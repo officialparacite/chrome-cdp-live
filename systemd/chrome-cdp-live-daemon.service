@@ -4,7 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/node %h/Projects/chrome-cdp-live/scripts/chrome-cdp-daemon.mjs
+ExecStart=/usr/bin/node %h/Projects/chrome-cdp-live/scripts/chrome-cdp-live-daemon.mjs
 Restart=on-failure
 RestartSec=2
 

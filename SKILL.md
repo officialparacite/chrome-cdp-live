@@ -1,8 +1,8 @@
 ---
-name: chrome-cdp
+name: chrome-cdp-live
 description: >-
   Use this skill to control the user's open Chrome browser directly via the
-  Chrome DevTools Protocol (CDP) using the event-driven `chrome-cdp` (live) CLI.
+  Chrome DevTools Protocol (CDP) using the event-driven `chrome-cdp-live` CLI.
   Activate when asked to inspect or manipulate browser tabs, navigate pages,
   click or type in web apps, read page text or DOM diffs, take screenshots or
   PDFs, inspect raw console logs, network requests, cookies (`Cookie` /
@@ -11,33 +11,35 @@ description: >-
   commands.
 ---
 
-# Chrome CDP Live (`chrome-cdp`)
+# Chrome CDP Live (`chrome-cdp-live`)
 
 Zero-dependency, **zero-video, zero-audio**, event-driven CLI wrapping Chrome
 DevTools Protocol over Node's built-in `WebSocket`.
 
-## Persistent Event-Driven Daemon (`chrome-cdp-daemon`)
+## Persistent Event-Driven Daemon (`chrome-cdp-live-daemon`)
 
-`chrome-cdp-daemon.mjs` keeps a single persistent WebSocket open to Chrome over
-`~/.local/state/chrome-cdp/daemon.sock` (override via `CHROME_CDP_SOCKET`).
+A user systemd service (`chrome-cdp-live-daemon.service`) runs
+[chrome-cdp-live-daemon.mjs](./scripts/chrome-cdp-live-daemon.mjs) on login and
+keeps a single persistent WebSocket open to Chrome over
+`~/.local/state/chrome-cdp-live/daemon.sock` (override via `CHROME_CDP_LIVE_SOCKET`).
 When a tab is watched (started automatically on `snapshot` or `--diff`, or
 explicitly via `watch`), it buffers **full raw HTTP wire headers (including
 `Cookie` and `Set-Cookie` via CDP `*ExtraInfo`), `postData`, redirect hops,
 WebSocket frames, console logs, JS exceptions, and navigation events** in local
 RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
 
-- Check daemon state: `chrome-cdp daemon status` (shows active `watchers`)
-- Reset upstream WebSocket (for example after restarting Chrome): `chrome-cdp daemon reconnect`
-- Bypass daemon for one command: `CHROME_CDP_DIRECT=1 chrome-cdp ...`
+- Check daemon state: `chrome-cdp-live daemon status` (shows active `watchers`)
+- Reset upstream WebSocket (for example after restarting Chrome): `chrome-cdp-live daemon reconnect`
+- Bypass daemon for one command: `CHROME_CDP_DIRECT=1 chrome-cdp-live ...`
 
 ## Prerequisites & Sandbox Note
 
 * Chrome must have remote debugging enabled at `chrome://inspect/#remote-debugging`
-  (or via `--remote-debugging-port`). `chrome-cdp` reads
+  (or via `--remote-debugging-port`). `chrome-cdp-live` reads
   `~/.config/google-chrome/DevToolsActivePort` dynamically; do not hardcode port `9222`.
 * **Sandbox note:** In sandboxed terminals, `127.0.0.1`,
-  `~/.local/state/chrome-cdp/daemon.sock`, and
-  `~/.config/google-chrome/DevToolsActivePort` may be blocked. Run `chrome-cdp`
+  `~/.local/state/chrome-cdp-live/daemon.sock`, and
+  `~/.config/google-chrome/DevToolsActivePort` may be blocked. Run `chrome-cdp-live`
   commands with `BypassSandbox: true`.
 * Before the first connection after Chrome starts, tell the user in one line:
   "Your browser may ask you to allow the connection. Click Allow."
@@ -47,7 +49,7 @@ RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
 If a command fails to connect or Chrome may be closed, run:
 
 ```bash
-~/.agents/skills/chrome-cdp/scripts/chrome-check.sh
+~/.agents/skills/chrome-cdp-live/scripts/chrome-check.sh
 ```
 
 Interpret its output line:
@@ -72,7 +74,7 @@ names. Do it without asking again:
 Working etiquette:
 
 - When the request is about a tab the user has open ("this tab", "this page"),
-  work in that tab. Otherwise open a new tab with `chrome-cdp open <url>`.
+  work in that tab. Otherwise open a new tab with `chrome-cdp-live open <url>`.
 - If a tab shows a sign-in page and no credentials were provided, ask the user
   to sign in there. Security keys and phone approval prompts are theirs to do.
 - Do not type in a tab the user is actively typing in at the same time.
@@ -81,7 +83,7 @@ Working etiquette:
 
 ## Practical Tips & CDP Recorder
 
-- **Wait after actions that load data:** Use `chrome-cdp -t <tab> wait <selector|ms> [--text <sub>]`,
+- **Wait after actions that load data:** Use `chrome-cdp-live -t <tab> wait <selector|ms> [--text <sub>]`,
   `wait --network-idle`, `wait --response <substr>`, `wait --url <substr>`, or `wait --console <substr>`
   before reading updated content.
 - **Stubborn inputs:** If a field ignores programmatic fill, click it first,
@@ -104,7 +106,7 @@ Working etiquette:
    pass `--filter`, `--status`, or `--type`.
 2. **Compact index first, raw dump on demand:** Run `events network` to see
    `[#seq]` lines with tags like `[req:Cookie,Auth,body | res:Set-Cookie]`, then
-   run **`chrome-cdp -t <tab> req <seq>`** for the full raw request/response
+   run **`chrome-cdp-live -t <tab> req <seq>`** for the full raw request/response
    (real `HttpOnly` `Cookie`, `Authorization`, `postData`, `Set-Cookie`, and
    response body—even after the click already finished). Add `--curl` to export
    a ready-to-run `curl` command.
@@ -114,13 +116,13 @@ Working etiquette:
    `key`, `select`, or `nav` to get only `+ / ~ / -` changed elements and new
    errors in one call (auto falls back to full snapshot on URL change or `>50%`
    DOM churn).
-5. **Batch multi-step flows:** Use `chrome-cdp batch` to chain steps (halts
+5. **Batch multi-step flows:** Use `chrome-cdp-live batch` to chain steps (halts
    automatically if the user triggers preemption via double-`Esc`, `Stop`, or
    moving the mouse while acting).
 
 ## When to Turn the Visual Cursor Overlay ON vs OFF
 
-* **Turn ON (`chrome-cdp -t <tab> watch --overlay`):** For **interactive
+* **Turn ON (`chrome-cdp-live -t <tab> watch --overlay`):** For **interactive
   browsing**—clicking, typing, navigating, filling forms, or visually
   guiding/highlighting elements—so the user can watch the virtual cursor ripple
   & status pill and pause anytime (double-`Esc`, `Stop`, or moving the mouse

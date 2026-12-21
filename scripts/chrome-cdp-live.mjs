@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * chrome-cdp (live): Zero-dependency Chrome DevTools Protocol CLI with
+ * chrome-cdp-live: Zero-dependency Chrome DevTools Protocol CLI with
  * event-driven daemon watchers, instant buffered console/network/nav events,
  * snapshot diffing, combined action+diff receipts, and optional Shadow-DOM
  * overlays with instant user preemption (zero video, zero audio).
@@ -16,11 +16,11 @@ import {
   overlayHighlight,
   overlayMarkAgentInput,
   overlayStatus,
-} from './chrome-cdp-overlay.mjs';
+} from './chrome-cdp-live-overlay.mjs';
 
 const DEFAULT_TIMEOUT = 15000;
 const CONNECT_TIMEOUT = 30000;
-const DAEMON_SOCK = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp/daemon.sock');
+const DAEMON_SOCK = process.env.CHROME_CDP_LIVE_SOCKET || process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp-live/daemon.sock');
 
 const VALUE_FLAGS = new Set([
   'tab', 'timeout', 'max', 'selector', 'text', 'xy', 'button',
@@ -485,7 +485,7 @@ class DaemonCDPClient {
         this.connectWaiter = null;
         try { socket.destroy(); } catch {}
         reject(new Error(
-          `Timed out connecting through chrome-cdp-daemon after ${timeoutMs}ms. ` +
+          `Timed out connecting through chrome-cdp-live-daemon after ${timeoutMs}ms. ` +
           `Check if Chrome is showing an "Allow remote debugging" prompt.`
         ));
       }, timeoutMs);
@@ -724,7 +724,7 @@ function buildElementLookupExpr(target, textMatch) {
     if (/^@\\d+$/.test(target)) {
       const idx = Number(target.slice(1)) - 1;
       el = (window.__cdpRefs || [])[idx] || null;
-      if (!el) return { error: 'Ref ' + target + ' not found. Run "chrome-cdp snapshot" first.' };
+      if (!el) return { error: 'Ref ' + target + ' not found. Run "chrome-cdp-live snapshot" first.' };
       if (!el.isConnected) return { error: 'Ref ' + target + ' is detached from the DOM. Re-run snapshot.' };
     } else if (textMatch && !target) {
       const needle = textMatch.toLowerCase();
@@ -1061,7 +1061,7 @@ async function setCachedSnapshot(client, targetId, sessionId, snap) {
 
 function requireDaemon(client, feature) {
   if (!client.isDaemon) {
-    throw new Error(`"${feature}" requires the persistent chrome-cdp-live daemon (socket: ${DAEMON_SOCK}).`);
+    throw new Error(`"${feature}" requires the persistent chrome-cdp-live-daemon (socket: ${DAEMON_SOCK}).`);
   }
 }
 
@@ -1187,10 +1187,10 @@ async function maybeShowOverlayCursor(client, sessionId, x, y, pulse) {
 }
 
 function makeUsage() {
-  return `chrome-cdp (live) — zero-dependency, event-driven Chrome DevTools Protocol CLI
+  return `chrome-cdp-live — zero-dependency, event-driven Chrome DevTools Protocol CLI
 
 Usage:
-  chrome-cdp [global flags] <command> [args...]
+  chrome-cdp-live [global flags] <command> [args...]
 
 Global flags:
   -t, --tab <sel>      Target tab by index, targetId prefix, or URL/title substring
@@ -1255,7 +1255,8 @@ Commands:
   batch [file]                       Run JSON array of commands (stops on preemption)
 
 Env:
-  CHROME_CDP_SOCKET      Unix socket path (default ~/.local/state/chrome-cdp/daemon.sock)
+  CHROME_CDP_LIVE_SOCKET Unix socket path (default ~/.local/state/chrome-cdp-live/daemon.sock)
+  CHROME_CDP_SOCKET      Legacy alias for CHROME_CDP_LIVE_SOCKET
   CHROME_CDP_DIRECT      Set to 1 to bypass the persistent daemon
   CHROME_CDP_URL         Direct ws:// URL override
   CHROME_CDP_PORT        Use http://127.0.0.1:<port>/json/version
@@ -1316,7 +1317,7 @@ async function runCommand(ctx, cmd, args, flags) {
       requireDaemon(client, 'events');
       const kind = (args[0] || 'all').toLowerCase();
       if (!['all', 'console', 'network', 'nav', 'ws'].includes(kind)) {
-        throw new Error('Usage: chrome-cdp events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--type <csv>] [--full] [--clear]');
+        throw new Error('Usage: chrome-cdp-live events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--type <csv>] [--full] [--clear]');
       }
       const target = await resolveTab(client, flags.tab);
       const resourceTypes = flags.type ? String(flags.type).split(',').map((s) => s.trim()).filter(Boolean) : [];
@@ -1337,7 +1338,7 @@ async function runCommand(ctx, cmd, args, flags) {
       for (const e of res.console || []) lines.push(formatConsoleLine(e));
       for (const r of res.network || []) {
         if (flags.full) {
-          lines.push(formatRequestDetail({ ...r, body: undefined, bodyError: 'use "chrome-cdp req <seq>" for response body' }, 0));
+          lines.push(formatRequestDetail({ ...r, body: undefined, bodyError: 'use "chrome-cdp-live req <seq>" for response body' }, 0));
         } else {
           lines.push(formatNetworkLine(r));
         }
@@ -1351,7 +1352,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'req': {
       requireDaemon(client, 'req');
       const ref = args[0];
-      if (!ref) throw new Error('Usage: chrome-cdp req <seq|requestId> [--no-body] [--curl] [--max <chars>] [--json]');
+      if (!ref) throw new Error('Usage: chrome-cdp-live req <seq|requestId> [--no-body] [--curl] [--max <chars>] [--json]');
       const target = await resolveTab(client, flags.tab);
       const res = await client.control({
         __daemon: 'req',
@@ -1371,7 +1372,7 @@ async function runCommand(ctx, cmd, args, flags) {
       requireDaemon(client, 'tail');
       const kind = (args[0] || 'all').toLowerCase();
       if (!['all', 'console', 'network', 'nav', 'ws'].includes(kind)) {
-        throw new Error('Usage: chrome-cdp tail [console|network|nav|ws|all] [--duration <ms>] [--filter <s>]');
+        throw new Error('Usage: chrome-cdp-live tail [console|network|nav|ws|all] [--duration <ms>] [--filter <s>]');
       }
       const target = await resolveTab(client, flags.tab);
       const filter = flags.filter ? String(flags.filter).toLowerCase() : '';
@@ -1429,12 +1430,12 @@ async function runCommand(ctx, cmd, args, flags) {
       const { sessionId } = await needSession();
       if (sub === 'status') {
         const text = args.slice(1).join(' ');
-        if (!text) throw new Error('Usage: chrome-cdp overlay status "<text>" [--state idle|watching|acting|paused]');
+        if (!text) throw new Error('Usage: chrome-cdp-live overlay status "<text>" [--state idle|watching|acting|paused]');
         await overlayStatus(client, sessionId, text, flags.state || 'idle', timeoutMs);
         return { text: `Overlay status set: "${text}" (${flags.state || 'idle'})` };
       }
       if (sub === 'annotate') {
-        if (!flags.xy) throw new Error('Usage: chrome-cdp overlay annotate --xy x,y [--width w] [--height h] --label "<text>" [--color #hex] [--ttl ms]');
+        if (!flags.xy) throw new Error('Usage: chrome-cdp-live overlay annotate --xy x,y [--width w] [--height h] --label "<text>" [--color #hex] [--ttl ms]');
         const [x, y] = String(flags.xy).split(',').map((n) => Number(n.trim()));
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`Invalid --xy "${flags.xy}".`);
         const opts = {
@@ -1451,7 +1452,7 @@ async function runCommand(ctx, cmd, args, flags) {
       }
       if (sub === 'highlight') {
         const target = args[1];
-        if (!target && !flags.text) throw new Error('Usage: chrome-cdp overlay highlight <@ref|selector> [--label "<text>"] [--color #hex] [--ttl ms]');
+        if (!target && !flags.text) throw new Error('Usage: chrome-cdp-live overlay highlight <@ref|selector> [--label "<text>"] [--color #hex] [--ttl ms]');
         const targetExpr = buildElementLookupExpr(target, flags.text);
         const rect = await overlayHighlight(client, sessionId, targetExpr, {
           label: flags.label || '',
@@ -1464,7 +1465,7 @@ async function runCommand(ctx, cmd, args, flags) {
         await overlayClear(client, sessionId, Boolean(flags.destroy), timeoutMs);
         return { text: flags.destroy ? 'Overlay destroyed.' : 'Overlay cleared.' };
       }
-      throw new Error('Usage: chrome-cdp overlay <status|annotate|highlight|clear> ...');
+      throw new Error('Usage: chrome-cdp-live overlay <status|annotate|highlight|clear> ...');
     }
 
     case 'resume': {
@@ -1527,7 +1528,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'nav':
     case 'goto': {
       const url = args[0];
-      if (!url) throw new Error(`Usage: chrome-cdp ${cmd} <url>`);
+      if (!url) throw new Error(`Usage: chrome-cdp-live ${cmd} <url>`);
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
       await client.send('Page.enable', {}, sessionId, timeoutMs);
@@ -1712,7 +1713,7 @@ async function runCommand(ctx, cmd, args, flags) {
       }
 
       const target = args[0];
-      if (!target) throw new Error('Usage: chrome-cdp wait <selector|ms> [--text <sub>] | --network-idle [ms] | --response <substr> | --url <substr> | --console <substr>');
+      if (!target) throw new Error('Usage: chrome-cdp-live wait <selector|ms> [--text <sub>] | --network-idle [ms] | --response <substr> | --url <substr> | --console <substr>');
       if (/^\d+$/.test(target)) {
         const ms = Number(target);
         await sleep(ms);
@@ -1825,7 +1826,7 @@ async function runCommand(ctx, cmd, args, flags) {
       } else {
         expr = args.join(' ');
       }
-      if (!expr.trim()) throw new Error('Usage: chrome-cdp eval <js|-> [--stdin]');
+      if (!expr.trim()) throw new Error('Usage: chrome-cdp-live eval <js|-> [--stdin]');
       const { sessionId } = await needSession();
       try {
         const res = await evalInSession(client, sessionId, expr, { awaitPromise: true, returnByValue: true, timeoutMs });
@@ -1842,7 +1843,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'click': {
       const target = args[0];
       if (!target && !flags.text && !flags.xy) {
-        throw new Error('Usage: chrome-cdp click <@ref|selector> [--text <match>] [--xy x,y] [--button left|right|middle] [--double] [--diff] [--settle <ms>]');
+        throw new Error('Usage: chrome-cdp-live click <@ref|selector> [--text <match>] [--xy x,y] [--button left|right|middle] [--double] [--diff] [--settle <ms>]');
       }
       const button = flags.button || 'left';
       const beforeTs = Date.now();
@@ -1864,7 +1865,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'hover': {
       const target = args[0];
       if (!target && !flags.text && !flags.xy) {
-        throw new Error('Usage: chrome-cdp hover <@ref|selector> [--text <match>] [--xy x,y]');
+        throw new Error('Usage: chrome-cdp-live hover <@ref|selector> [--text <match>] [--xy x,y]');
       }
       const { sessionId } = await needSession();
       const pt = await resolveElementCenter(client, sessionId, target, flags.text, flags.xy);
@@ -1878,7 +1879,7 @@ async function runCommand(ctx, cmd, args, flags) {
       const target = args[0];
       const text = args.slice(1).join(' ');
       if (!target || args.length < 2) {
-        throw new Error('Usage: chrome-cdp type <@ref|selector> <text> [--clear] [--keys] [--enter] [--diff] [--settle <ms>]');
+        throw new Error('Usage: chrome-cdp-live type <@ref|selector> <text> [--clear] [--keys] [--enter] [--diff] [--settle <ms>]');
       }
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
@@ -1921,7 +1922,7 @@ async function runCommand(ctx, cmd, args, flags) {
 
     case 'key': {
       const combo = args[0];
-      if (!combo) throw new Error('Usage: chrome-cdp key <combo> (e.g. Enter, Control+a, ArrowDown)');
+      if (!combo) throw new Error('Usage: chrome-cdp-live key <combo> (e.g. Enter, Control+a, ArrowDown)');
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
       await dispatchKey(client, sessionId, combo);
@@ -1959,7 +1960,7 @@ async function runCommand(ctx, cmd, args, flags) {
 
     case 'select': {
       const [target, val] = args;
-      if (!target || val === undefined) throw new Error('Usage: chrome-cdp select <@ref|selector> <valueOrLabel>');
+      if (!target || val === undefined) throw new Error('Usage: chrome-cdp-live select <@ref|selector> <valueOrLabel>');
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
       const expr = `(() => {
@@ -1987,7 +1988,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'upload': {
       const target = args[0];
       const files = args.slice(1).map((f) => path.resolve(f));
-      if (!target || files.length === 0) throw new Error('Usage: chrome-cdp upload <@ref|selector> <file...>');
+      if (!target || files.length === 0) throw new Error('Usage: chrome-cdp-live upload <@ref|selector> <file...>');
       for (const f of files) {
         if (!fs.existsSync(f)) throw new Error(`File not found: ${f}`);
       }
@@ -2170,7 +2171,7 @@ async function runCommand(ctx, cmd, args, flags) {
       const { sessionId } = await needSession();
       if (sub === 'set') {
         if (!flags.name || flags.value === undefined) {
-          throw new Error('Usage: chrome-cdp cookies set --name <n> --value <v> [--url <u>] [--domain <d>]');
+          throw new Error('Usage: chrome-cdp-live cookies set --name <n> --value <v> [--url <u>] [--domain <d>]');
         }
         const params = { name: flags.name, value: String(flags.value) };
         if (flags.url) params.url = flags.url;
@@ -2184,7 +2185,7 @@ async function runCommand(ctx, cmd, args, flags) {
         return { text: `Set cookie ${flags.name}.` };
       }
       if (sub === 'delete') {
-        if (!flags.name) throw new Error('Usage: chrome-cdp cookies delete --name <n> [--domain <d>] [--url <u>]');
+        if (!flags.name) throw new Error('Usage: chrome-cdp-live cookies delete --name <n> [--domain <d>] [--url <u>]');
         const params = { name: flags.name };
         if (flags.domain) params.domain = flags.domain;
         if (flags.url) params.url = flags.url;
@@ -2201,7 +2202,7 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'storage': {
       const kind = (args[0] || 'local').toLowerCase();
       if (kind !== 'local' && kind !== 'session') {
-        throw new Error('Usage: chrome-cdp storage [local|session] [get|set|remove|clear] [key] [value]');
+        throw new Error('Usage: chrome-cdp-live storage [local|session] [get|set|remove|clear] [key] [value]');
       }
       const store = kind === 'local' ? 'localStorage' : 'sessionStorage';
       const op = args[1] || 'get';
@@ -2216,12 +2217,12 @@ async function runCommand(ctx, cmd, args, flags) {
         return flags.json ? { output: res.value } : { text: formatEvalValue(res.value) };
       }
       if (op === 'set') {
-        if (key === undefined || val === undefined) throw new Error('Usage: chrome-cdp storage <local|session> set <key> <value>');
+        if (key === undefined || val === undefined) throw new Error('Usage: chrome-cdp-live storage <local|session> set <key> <value>');
         await evalInSession(client, sessionId, `${store}.setItem(${JSON.stringify(key)}, ${JSON.stringify(val)})`);
         return { text: `Set ${store}.${key}` };
       }
       if (op === 'remove' || op === 'delete') {
-        if (key === undefined) throw new Error('Usage: chrome-cdp storage <local|session> remove <key>');
+        if (key === undefined) throw new Error('Usage: chrome-cdp-live storage <local|session> remove <key>');
         await evalInSession(client, sessionId, `${store}.removeItem(${JSON.stringify(key)})`);
         return { text: `Removed ${store}.${key}` };
       }
@@ -2258,7 +2259,7 @@ async function runCommand(ctx, cmd, args, flags) {
 
     case 'cdp': {
       const method = args[0];
-      if (!method) throw new Error('Usage: chrome-cdp cdp <Method> [jsonParams|-] [--browser] [--stdin]');
+      if (!method) throw new Error('Usage: chrome-cdp-live cdp <Method> [jsonParams|-] [--browser] [--stdin]');
       let rawParams = '';
       if (flags.stdin || args[1] === '-') {
         rawParams = await readStdin();
@@ -2310,7 +2311,7 @@ async function runCommand(ctx, cmd, args, flags) {
     }
 
     default:
-      throw new Error(`Unknown command "${cmd}". Run "chrome-cdp --help" for usage.`);
+      throw new Error(`Unknown command "${cmd}". Run "chrome-cdp-live --help" for usage.`);
   }
 }
 
@@ -2377,6 +2378,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`chrome-cdp error: ${err.message || err}`);
+  console.error(`chrome-cdp-live error: ${err.message || err}`);
   process.exit(1);
 });

@@ -1,47 +1,67 @@
 # chrome-cdp-live
 
-Zero-dependency, **zero-video, zero-audio**, event-driven upgrade to `chrome-cdp`
-built for full raw visibility (zero guardrails, no hidden requests/cookies/bodies)
-and low-token multi-step automation.
+Zero-dependency, **zero-video, zero-audio**, event-driven Chrome DevTools
+Protocol CLI, persistent WebSocket multiplexer/watcher daemon, and Agent Skill
+built for full raw visibility (no hidden requests/cookies/bodies) and low-token
+multi-step automation.
 
 Repository: `git@github.com:officialparacite/chrome-cdp-live.git`
 
-## What's new over baseline `chrome-cdp`
+## Quick install
+
+1. Clone to `~/Projects/chrome-cdp-live`:
+   ```bash
+   git clone git@github.com:officialparacite/chrome-cdp-live.git ~/Projects/chrome-cdp-live
+   ```
+2. Symlink the CLI onto your `PATH`:
+   ```bash
+   mkdir -p ~/.local/bin
+   ln -sfn ~/Projects/chrome-cdp-live/scripts/chrome-cdp-live.mjs ~/.local/bin/chrome-cdp-live
+   ```
+3. Symlink the skill into your agents' skills folders:
+   ```bash
+   ln -sfn ~/Projects/chrome-cdp-live ~/.agents/skills/chrome-cdp-live
+   ln -sfn ~/Projects/chrome-cdp-live ~/.gemini/config/skills/chrome-cdp-live
+   ln -sfn ~/Projects/chrome-cdp-live ~/.claude/skills/chrome-cdp-live
+   ln -sfn ~/Projects/chrome-cdp-live ~/.config/opencode/skills/chrome-cdp-live
+   ```
+4. Install and start the persistent daemon:
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp ~/Projects/chrome-cdp-live/systemd/chrome-cdp-live-daemon.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now chrome-cdp-live-daemon.service
+   ```
+5. Enable remote debugging in Chrome at `chrome://inspect/#remote-debugging` (tick **Allow remote debugging for this browser instance**).
+
+Check state anytime with `chrome-cdp-live daemon status`.
+
+## What's included
+
+- `scripts/chrome-cdp-live.mjs` — CLI client (`chrome-cdp-live`)
+- `scripts/chrome-cdp-live-daemon.mjs` — persistent Unix-socket multiplexer & raw HTTP/WS watcher daemon (`~/.local/state/chrome-cdp-live/daemon.sock`)
+- `scripts/chrome-cdp-live-overlay.mjs` — opt-in Shadow-DOM visual cursor/highlight overlay & preemption detector
+- `scripts/chrome-check.sh` — browser reachability check
+- `systemd/chrome-cdp-live-daemon.service` — portable user systemd unit template
+- `bench/compare.mjs` — local 80-element app, raw `Cookie`/`Set-Cookie`/redirect/`--curl`, wait & overlay benchmark
+- `bench/compare-real.mjs` — live GitHub SPA & Wikipedia search comparison
+- `SKILL.md` & `references/cdp-reference.md` — agent skill docs
+
+## Key features
 
 - **Full raw HTTP wire capture (`*ExtraInfo` + redirects)**: merges CDP's
   `Network.requestWillBeSentExtraInfo` (real `Cookie` / `HttpOnly` cookies) and
   `Network.responseReceivedExtraInfo` (real `Set-Cookie` headers), preserves
   redirect hops with distinct `[#seq]` IDs, and keeps full `postData` and
-  on-demand response bodies via `chrome-cdp -t <tab> req <seq>` (plus `--curl`).
-- **WebSocket frame capture**: buffers raw sent/received WS frames (`events ws`,
-  `tail ws`).
-- **Per-tab daemon watchers (`watch`, `unwatch`, `watchers`)**: auto-starts
-  silently on `snapshot` or `--diff` (no overlay unless you pass `--overlay`).
-  All buffering stays in local RAM at **0 token cost**.
-- **Instant event reads (`events`) & live streaming (`tail`)**: **nothing is
-  hidden by default**; optional `--filter`, `--status`, `--type`, `--full` let
-  you slice when you want.
+  on-demand response bodies via `chrome-cdp-live -t <tab> req <seq>` (plus `--curl`).
+- **WebSocket frame capture**: buffers raw sent/received WS frames (`events ws`, `tail ws`).
+- **Auto-watch & diffs**: `snapshot` and `--diff` auto-watch silently (no overlay).
+  Append `--diff` to `click`, `type`, `key`, `select`, or `nav` for compact
+  `+ / ~ / -` diffs plus new console/HTTP errors in one call.
 - **Event-driven waits**: `wait --network-idle [ms]`, `wait --response <substr>`,
   `wait --url <substr>`, and `wait --console <substr>`.
-- **Snapshot diffs & action receipts (`--diff`)**: `snapshot --diff` and
-  `click/type/key/select/nav ... --diff` return only `+ / ~ / -` changed
-  elements plus any new console/HTTP errors in one turn (auto falls back to full
-  snapshot on URL change or `>50%` DOM churn).
-- **Opt-in Shadow-DOM overlay & preemption (`overlay`, `resume`)**: status pill
-  with Stop button, click cursor ripple, highlight boxes/annotations, and
-  instant preemption on double-`Esc`, Stop click, or physical mouse move during
-  `acting`.
-
-## Files
-
-- `scripts/chrome-cdp.mjs` — CLI client
-- `scripts/chrome-cdp-daemon.mjs` — persistent Unix-socket multiplexer & raw watcher daemon
-- `scripts/chrome-cdp-overlay.mjs` — opt-in Shadow-DOM overlay & preemption detector
-- `scripts/chrome-check.sh` — browser reachability check
-- `systemd/chrome-cdp-live-daemon.service` — portable user systemd template (not enabled by default)
-- `bench/compare.mjs` — local 80-element app, raw `Cookie`/`Set-Cookie`/redirect/`--curl`, wait & overlay benchmark
-- `bench/compare-real.mjs` — live GitHub SPA & Wikipedia search comparison
-- `SKILL.md` & `references/cdp-reference.md` — agent skill docs
+- **Opt-in visual cursor overlay**: `watch --overlay` enables the virtual cursor
+  ripple, status pill, and `Stop` preemption button.
 
 ## Run side-by-side benchmarks
 

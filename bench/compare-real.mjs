@@ -12,9 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LIVE_ROOT = path.resolve(__dirname, '..');
-const LIVE_CLI = path.join(LIVE_ROOT, 'scripts/chrome-cdp.mjs');
-const LIVE_DAEMON = path.join(LIVE_ROOT, 'scripts/chrome-cdp-daemon.mjs');
-const BASE_CLI = process.env.BASE_CHROME_CDP || '/home/paracite/.local/bin/chrome-cdp';
+const LIVE_CLI = path.join(LIVE_ROOT, 'scripts/chrome-cdp-live.mjs');
+const LIVE_DAEMON = path.join(LIVE_ROOT, 'scripts/chrome-cdp-live-daemon.mjs');
+const BASE_CLI = process.env.BASE_CHROME_CDP || '/home/paracite/Projects/chrome-cdp/scripts/chrome-cdp.mjs';
 const BENCH_SOCK = '/tmp/chrome-cdp-live-real-bench.sock';
 const BASE_PROMPT_TOKENS = 1500;
 

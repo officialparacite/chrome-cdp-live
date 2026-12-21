@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * chrome-cdp-daemon (live): Persistent Chrome DevTools Protocol WebSocket
+ * chrome-cdp-live-daemon: Persistent Chrome DevTools Protocol WebSocket
  * multiplexer with zero-video, zero-audio event-driven per-tab watchers,
  * bounded console/network/nav ring buffers, snapshot cache, preemption routing,
  * and NDJSON pub/sub streaming.
@@ -9,9 +9,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { OVERLAY_BOOTSTRAP_SCRIPT } from './chrome-cdp-overlay.mjs';
+import { OVERLAY_BOOTSTRAP_SCRIPT } from './chrome-cdp-live-overlay.mjs';
 
-const SOCK_PATH = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp/daemon.sock');
+const SOCK_PATH = process.env.CHROME_CDP_LIVE_SOCKET || process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp-live/daemon.sock');
 const DEFAULT_CONNECT_TIMEOUT = 30000;
 const MAX_CONSOLE_BUF = 200;
 const MAX_NETWORK_BUF = 200;
@@ -925,7 +925,7 @@ async function handleControl(client, msg) {
       case 'events': {
         const w = watchedTabs.get(msg.targetId);
         if (!w) {
-          reply({ ok: false, notWatched: true, error: `Tab ${msg.targetId} is not being watched. Run "chrome-cdp -t <tab> watch" first.` });
+          reply({ ok: false, notWatched: true, error: `Tab ${msg.targetId} is not being watched. Run "chrome-cdp-live -t <tab> watch" first.` });
           return;
         }
         reply(getFilteredEvents(w, {
@@ -943,7 +943,7 @@ async function handleControl(client, msg) {
       case 'req': {
         const w = watchedTabs.get(msg.targetId);
         if (!w) {
-          reply({ ok: false, notWatched: true, error: `Tab ${msg.targetId} is not being watched. Run "chrome-cdp -t <tab> watch" first.` });
+          reply({ ok: false, notWatched: true, error: `Tab ${msg.targetId} is not being watched. Run "chrome-cdp-live -t <tab> watch" first.` });
           return;
         }
         const detail = await getRequestDetail(w, msg.ref, {
@@ -1103,7 +1103,7 @@ function startServer() {
 
   server.listen(SOCK_PATH, () => {
     try { fs.chmodSync(SOCK_PATH, 0o600); } catch {}
-    console.log(`chrome-cdp-daemon (live) listening on ${SOCK_PATH}`);
+    console.log(`chrome-cdp-live-daemon listening on ${SOCK_PATH}`);
   });
 
   const shutdown = () => {
