@@ -1,0 +1,12 @@
+[Unit]
+Description=Persistent Chrome CDP Live Event-Driven Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node %h/Projects/chrome-cdp-live/scripts/chrome-cdp-daemon.mjs
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
