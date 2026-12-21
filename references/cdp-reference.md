@@ -1,7 +1,8 @@
 # `chrome-cdp` (live) Reference
 
-Recipes for event-driven watchers, snapshot diffs, overlays, preemption, batching,
-and raw CDP commands.
+Recipes for raw API reverse engineering (`Cookie`, `Set-Cookie`, `postData`,
+response bodies, `--curl`, WebSocket frames), event-driven watchers, snapshot
+diffs, opt-in overlays, preemption, batching, and raw CDP commands.
 
 ## Environment Overrides
 
@@ -11,25 +12,44 @@ and raw CDP commands.
 * `CHROME_CDP_PORT` — legacy HTTP discovery port (`http://127.0.0.1:<port>/json/version`).
 * `CHROME_USER_DATA_DIR` — custom Chrome profile directory containing `DevToolsActivePort`.
 
-## Event-Driven Watching & Instant Reads
+## Raw API Reverse Engineering (`events`, `req`, `--curl`, `ws`)
+
+Chrome strips `Cookie` and `Set-Cookie` from standard `requestWillBeSent` /
+`responseReceived` events. `chrome-cdp-daemon.mjs` automatically merges
+`Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo`
+and preserves redirect hops with their own `[#seq]` IDs—nothing is hidden or
+redacted.
 
 ```bash
-# Start watching a tab (optional --overlay mounts status pill + Stop button)
-chrome-cdp -t 0 watch --overlay
+# 1. Start watching (or just run snapshot / --diff to auto-watch)
+chrome-cdp -t 0 watch
 
-# Instant read of buffered console, network, and navigation events (0 ms wait)
-chrome-cdp -t 0 events all
-chrome-cdp -t 0 events network --filter /api/ --status 5
-chrome-cdp -t 0 events console --clear
+# 2. Interact with the site (click, type, nav), then list ALL buffered requests
+chrome-cdp -t 0 events network
 
-# Stream live events to terminal
-chrome-cdp -t 0 tail all --duration 10000
+# Narrow ONLY when you want to
+chrome-cdp -t 0 events network --type fetch,xhr
+chrome-cdp -t 0 events network --filter /api/ --status 4
+
+# 3. Inspect 100% raw request/response (Cookie, HttpOnly Set-Cookie, postData, body)
+chrome-cdp -t 0 req 14
+chrome-cdp -t 0 req 14 --json
+
+# 4. Export as a reproducible curl command (preserves Cookie, Auth, headers, body)
+chrome-cdp -t 0 req 14 --curl
+
+# 5. Dump raw headers inline for every matching request
+chrome-cdp -t 0 events network --filter /api/ --full
+
+# 6. Inspect raw WebSocket frames (sent / received)
+chrome-cdp -t 0 events ws
+chrome-cdp -t 0 tail ws --duration 10000
 ```
 
 ## Snapshot Diffs & Combined Action Receipts
 
 ```bash
-# Establish baseline
+# Establish baseline (also auto-watches the tab without mounting the overlay)
 chrome-cdp -t 0 snapshot
 
 # Perform action, wait briefly for DOM settle, return compact diff + new errors in 1 call
@@ -57,9 +77,13 @@ chrome-cdp -t 0 wait --url /settings
 chrome-cdp -t 0 wait --console "Item created"
 ```
 
-## In-Page Shadow-DOM Overlays & Preemption
+## Opt-In Shadow-DOM Overlays & Preemption
+
+No overlay or pointer is mounted unless you explicitly run `watch --overlay` or
+an `overlay` subcommand:
 
 ```bash
+chrome-cdp -t 0 watch --overlay
 chrome-cdp -t 0 overlay status "Filling form..." --state acting
 chrome-cdp -t 0 overlay highlight "#submit" --label "Click here" --color "#22c55e" --ttl 4000
 chrome-cdp -t 0 overlay annotate --xy 240,120 --width 180 --height 44 --label "Target"
@@ -67,7 +91,7 @@ chrome-cdp -t 0 overlay clear
 chrome-cdp -t 0 overlay clear --destroy
 ```
 
-When `--overlay` is enabled on a watched tab:
+When `--overlay` is active on a watched tab:
 * Double-tapping `Escape` (within 600 ms), clicking **Stop** on the status pill,
   or moving the physical mouse while state is `acting` immediately flags the tab
   as preempted.

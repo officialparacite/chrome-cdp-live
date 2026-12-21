@@ -132,6 +132,33 @@ function startTestServer() {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
         }, 200);
+      } else if (req.url === '/api/login-redirect' && req.method === 'GET') {
+        res.writeHead(302, {
+          Location: '/api/session',
+          'Set-Cookie': [
+            'sid=secret_httponly_val; HttpOnly; Path=/',
+            'hop=redirect_cookie; Path=/',
+          ],
+        });
+        res.end();
+      } else if (req.url === '/api/session' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ authenticated: true, cookieHeader: req.headers.cookie || '' }));
+      } else if (req.url === '/api/secret' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Set-Cookie': 'refreshed=yes; HttpOnly; Path=/',
+          });
+          res.end(JSON.stringify({
+            ok: true,
+            echoedCookie: req.headers.cookie || '',
+            echoedAuth: req.headers.authorization || '',
+            echoedBody: body,
+          }));
+        });
       } else {
         res.writeHead(404);
         res.end('Not found');
@@ -342,6 +369,67 @@ async function main() {
       afterResumeResult: Array.isArray(batchAfterObj) ? batchAfterObj[0].result : null,
     };
 
+    // --- TEST 6: Raw API Reverse-Engineering (HttpOnly Cookie, Set-Cookie, redirect hop, postData, body, --curl) ---
+    await runCli(LIVE_CLI, ['-t', liveTabId, 'events', 'all', '--clear'], { env: liveEnv });
+    const t6Trigger = await runCli(LIVE_CLI, [
+      '-t', liveTabId, 'eval',
+      `(async () => {
+        await fetch('/api/login-redirect', { credentials: 'include' });
+        const r = await fetch('/api/secret', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer tok_999' },
+          body: JSON.stringify({ action: 'reveal', id: 7 })
+        });
+        return await r.json();
+      })()`,
+    ], { env: liveEnv });
+    await sleep(150);
+    const t6List = await runCli(LIVE_CLI, ['-t', liveTabId, 'events', 'network'], { env: liveEnv });
+    const redirMatch = t6List.stdout.match(/\[#(\d+)\]\s+\[302\]\s+GET\s+[^\n]*\/api\/login-redirect/);
+    const sessMatch = t6List.stdout.match(/\[#(\d+)\]\s+\[200\]\s+GET\s+[^\n]*\/api\/session/);
+    const secretMatch = t6List.stdout.match(/\[#(\d+)\]\s+\[200\]\s+POST\s+[^\n]*\/api\/secret[^\n]*/);
+    const redirectSeq = redirMatch ? redirMatch[1] : null;
+    const secretSeq = secretMatch ? secretMatch[1] : null;
+    const secretLineHasTags = Boolean(secretMatch && secretMatch[0].includes('req:Cookie,Auth,body') && secretMatch[0].includes('res:Set-Cookie'));
+
+    const t6RedirDetail = redirectSeq ? await runCli(LIVE_CLI, ['-t', liveTabId, 'req', redirectSeq], { env: liveEnv }) : { stdout: '' };
+    const t6SecretDetail = secretSeq ? await runCli(LIVE_CLI, ['-t', liveTabId, 'req', secretSeq], { env: liveEnv }) : { stdout: '' };
+    const t6SecretCurl = secretSeq ? await runCli(LIVE_CLI, ['-t', liveTabId, 'req', secretSeq, '--curl'], { env: liveEnv }) : { stdout: '' };
+
+    const redirHasHopCookie = t6RedirDetail.stdout.includes('hop=redirect_cookie') && t6RedirDetail.stdout.includes('sid=secret_httponly_val');
+    const secretHasCookie = t6SecretDetail.stdout.includes('sid=secret_httponly_val');
+    const secretHasAuth = t6SecretDetail.stdout.includes('Bearer tok_999');
+    const secretHasPostData = t6SecretDetail.stdout.includes('{"action":"reveal","id":7}');
+    const secretHasSetCookie = t6SecretDetail.stdout.includes('refreshed=yes');
+    const secretHasBody = t6SecretDetail.stdout.includes('echoedCookie') && t6SecretDetail.stdout.includes('sid=secret_httponly_val');
+    const curlOk = t6SecretCurl.stdout.includes('curl -X') && t6SecretCurl.stdout.includes("'POST'")
+      && t6SecretCurl.stdout.includes('sid=secret_httponly_val')
+      && t6SecretCurl.stdout.includes('Bearer tok_999')
+      && t6SecretCurl.stdout.includes('--data-raw');
+
+    const liveT6Ok = t6Trigger.code === 0
+      && Boolean(redirectSeq) && Boolean(sessMatch) && Boolean(secretSeq)
+      && secretLineHasTags && redirHasHopCookie && secretHasCookie
+      && secretHasAuth && secretHasPostData && secretHasSetCookie
+      && secretHasBody && curlOk;
+
+    results.test6 = {
+      ok: liveT6Ok,
+      redirectSeq,
+      sessSeq: sessMatch ? sessMatch[1] : null,
+      secretSeq,
+      secretLineHasTags,
+      redirHasHopCookie,
+      secretHasCookie,
+      secretHasAuth,
+      secretHasPostData,
+      secretHasSetCookie,
+      secretHasBody,
+      curlOk,
+      secretLine: secretMatch ? secretMatch[0] : '(missing)',
+    };
+
     await runCli(LIVE_CLI, ['-t', liveTabId, 'unwatch'], { env: liveEnv });
   } finally {
     if (baseTabId) await runCli(BASE_CLI, ['close', baseTabId]).catch(() => {});
@@ -382,13 +470,18 @@ async function main() {
   console.log('\nTest 5 — Overlay & batch preemption:');
   console.log(`  Live: ${results.test5.ok ? 'PASS' : 'FAIL'} (annotations=${results.test5.annotationsCount}, stoppedReason=${results.test5.stoppedReason}, afterResume=${results.test5.afterResumeResult})`);
 
+  console.log('\nTest 6 — Raw API capture (HttpOnly Cookie, Set-Cookie, redirect hop, postData, body, --curl):');
+  console.log(`  Live: ${results.test6.ok ? 'PASS' : 'FAIL'} (hops=#${results.test6.redirectSeq}->#${results.test6.sessSeq}, post=#${results.test6.secretSeq})`);
+  console.log(`    tags=${results.test6.secretLineHasTags} redirSetCookie=${results.test6.redirHasHopCookie} reqCookie=${results.test6.secretHasCookie} reqAuth=${results.test6.secretHasAuth} postData=${results.test6.secretHasPostData} resSetCookie=${results.test6.secretHasSetCookie} body=${results.test6.secretHasBody} curl=${results.test6.curlOk}`);
+  console.log(`    line: ${results.test6.secretLine}`);
+
   if (daemonErr.trim()) {
     console.log('\nDaemon stderr:\n' + daemonErr.trim());
   }
 
   const allPass = t1.baseT1Ok && t1.liveT1Ok
     && results.test2.liveCaught500 && results.test2.liveCaughtExc
-    && results.test3.ok && results.test4.ok && results.test5.ok;
+    && results.test3.ok && results.test4.ok && results.test5.ok && results.test6.ok;
   console.log(`\nOverall live verification: ${allPass ? 'ALL PASSED' : 'SOME FAILED'}`);
   if (!allPass) process.exit(1);
 }

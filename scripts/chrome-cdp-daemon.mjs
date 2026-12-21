@@ -16,6 +16,9 @@ const DEFAULT_CONNECT_TIMEOUT = 30000;
 const MAX_CONSOLE_BUF = 200;
 const MAX_NETWORK_BUF = 200;
 const MAX_NAV_BUF = 50;
+const MAX_WS_BUF = 200;
+const MAX_WS_PAYLOAD = 65536;
+const MAX_ORPHAN_EXTRA = 100;
 const INFLIGHT_STALE_MS = 30000;
 
 let upstreamWs = null;
@@ -85,6 +88,73 @@ function pushBounded(arr, item, maxLen) {
   if (arr.length > maxLen) {
     arr.splice(0, arr.length - maxLen);
   }
+}
+
+function setBoundedMap(map, key, val, maxLen) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > maxLen) {
+    const first = map.keys().next().value;
+    map.delete(first);
+  }
+}
+
+function mergeHeaders(base = {}, extra = {}) {
+  const out = {};
+  const keyByLower = new Map();
+  for (const [k, v] of Object.entries(base || {})) {
+    const lk = k.toLowerCase();
+    out[k] = v;
+    keyByLower.set(lk, k);
+  }
+  for (const [k, v] of Object.entries(extra || {})) {
+    const lk = k.toLowerCase();
+    const prevKey = keyByLower.get(lk);
+    if (prevKey && prevKey !== k) {
+      delete out[prevKey];
+    }
+    out[k] = v;
+    keyByLower.set(lk, k);
+  }
+  return out;
+}
+
+function hasHeaderCI(headers, nameLower) {
+  for (const k of Object.keys(headers || {})) {
+    if (k.toLowerCase() === nameLower) return true;
+  }
+  return false;
+}
+
+function summarizeNetworkRec(rec, includeFull = false) {
+  const reqHeaders = mergeHeaders(rec.requestHeaders, rec.extraRequestHeaders);
+  const resHeaders = mergeHeaders(rec.responseHeaders, rec.extraResponseHeaders);
+  const base = {
+    seq: rec.seq,
+    ts: rec.ts,
+    doneTs: rec.doneTs,
+    id: rec.id,
+    method: rec.method,
+    url: rec.url,
+    resourceType: rec.resourceType || '',
+    status: rec.status,
+    mime: rec.mime,
+    size: rec.size,
+    error: rec.error,
+    redirectedFrom: rec.redirectedFrom || null,
+    hasCookie: hasHeaderCI(reqHeaders, 'cookie'),
+    hasAuth: hasHeaderCI(reqHeaders, 'authorization'),
+    hasPostData: Boolean(rec.postData || rec.hasPostData),
+    hasSetCookie: hasHeaderCI(resHeaders, 'set-cookie'),
+  };
+  if (includeFull) {
+    base.requestHeaders = reqHeaders;
+    base.postData = rec.postData;
+    base.responseHeaders = resHeaders;
+    base.associatedCookies = rec.associatedCookies || [];
+    base.blockedCookies = rec.blockedCookies || [];
+  }
+  return base;
 }
 
 function pruneInflight(watcher, now = Date.now()) {
@@ -200,17 +270,63 @@ function handleWatcherEvent(watcher, method, params) {
     }
     case 'Network.requestWillBeSent': {
       const reqId = params.requestId;
+      // Preserve redirect hops as distinct records so redirect Set-Cookie stays intact.
+      if (params.redirectResponse) {
+        const prev = watcher.networkMap.get(reqId);
+        if (prev) {
+          if (prev.status === null && params.redirectResponse.status !== undefined) {
+            prev.status = params.redirectResponse.status;
+          }
+          if (params.redirectResponse.mimeType && !prev.mime) {
+            prev.mime = params.redirectResponse.mimeType;
+          }
+          if (params.redirectResponse.headers) {
+            prev.responseHeaders = mergeHeaders(prev.responseHeaders, params.redirectResponse.headers);
+          }
+          prev.isRedirectHop = true;
+          prev.doneTs = now;
+        }
+      }
       const rec = {
+        seq: watcher.nextReqSeq++,
         ts: now,
         id: reqId,
         method: params.request?.method || 'GET',
         url: params.request?.url || '',
+        resourceType: params.type || '',
+        redirectedFrom: params.redirectResponse ? (params.redirectResponse.url || null) : null,
+        requestHeaders: params.request?.headers || {},
+        extraRequestHeaders: {},
+        associatedCookies: [],
+        postData: params.request?.postData ?? null,
+        hasPostData: Boolean(params.request?.hasPostData),
         status: null,
         mime: '',
         size: 0,
         error: null,
+        responseHeaders: {},
+        extraResponseHeaders: {},
+        blockedCookies: [],
         doneTs: null,
       };
+      // Apply any ExtraInfo events that raced ahead of requestWillBeSent (only on non-redirect initial request).
+      if (!params.redirectResponse) {
+        const orphanReq = watcher.orphanExtraReq.get(reqId);
+        if (orphanReq) {
+          rec.extraRequestHeaders = mergeHeaders(rec.extraRequestHeaders, orphanReq.headers);
+          rec.associatedCookies = orphanReq.associatedCookies || [];
+          watcher.orphanExtraReq.delete(reqId);
+        }
+        const orphanRes = watcher.orphanExtraRes.get(reqId);
+        if (orphanRes) {
+          rec.extraResponseHeaders = mergeHeaders(rec.extraResponseHeaders, orphanRes.headers);
+          rec.blockedCookies = orphanRes.blockedCookies || [];
+          if (rec.status === null && orphanRes.statusCode !== undefined) {
+            rec.status = orphanRes.statusCode;
+          }
+          watcher.orphanExtraRes.delete(reqId);
+        }
+      }
       watcher.networkMap.set(reqId, rec);
       pushBounded(watcher.networkBuf, rec, MAX_NETWORK_BUF);
       // Keep networkMap bounded alongside ring buffer
@@ -228,23 +344,62 @@ function handleWatcherEvent(watcher, method, params) {
         __event: 'network',
         targetId: watcher.targetId,
         phase: 'request',
-        entry: rec,
+        entry: summarizeNetworkRec(rec, false),
         inflight: watcher.inflight.size,
       });
+      break;
+    }
+    case 'Network.requestWillBeSentExtraInfo': {
+      const reqId = params.requestId;
+      const rec = watcher.networkMap.get(reqId);
+      if (rec) {
+        rec.extraRequestHeaders = mergeHeaders(rec.extraRequestHeaders, params.headers || {});
+        if (Array.isArray(params.associatedCookies)) {
+          rec.associatedCookies = params.associatedCookies;
+        }
+      } else {
+        setBoundedMap(watcher.orphanExtraReq, reqId, {
+          headers: params.headers || {},
+          associatedCookies: params.associatedCookies || [],
+        }, MAX_ORPHAN_EXTRA);
+      }
       break;
     }
     case 'Network.responseReceived': {
       const rec = watcher.networkMap.get(params.requestId);
       if (rec) {
-        rec.status = params.response?.status ?? null;
-        rec.mime = params.response?.mimeType || '';
+        rec.status = params.response?.status ?? rec.status;
+        rec.mime = params.response?.mimeType || rec.mime;
+        if (params.response?.headers) {
+          rec.responseHeaders = mergeHeaders(rec.responseHeaders, params.response.headers);
+        }
         broadcast(watcher, {
           __event: 'network',
           targetId: watcher.targetId,
           phase: 'response',
-          entry: rec,
+          entry: summarizeNetworkRec(rec, false),
           inflight: watcher.inflight.size,
         });
+      }
+      break;
+    }
+    case 'Network.responseReceivedExtraInfo': {
+      const reqId = params.requestId;
+      const rec = watcher.networkMap.get(reqId);
+      if (rec) {
+        rec.extraResponseHeaders = mergeHeaders(rec.extraResponseHeaders, params.headers || {});
+        if (Array.isArray(params.blockedCookies)) {
+          rec.blockedCookies = params.blockedCookies;
+        }
+        if (rec.status === null && params.statusCode !== undefined) {
+          rec.status = params.statusCode;
+        }
+      } else {
+        setBoundedMap(watcher.orphanExtraRes, reqId, {
+          headers: params.headers || {},
+          blockedCookies: params.blockedCookies || [],
+          statusCode: params.statusCode,
+        }, MAX_ORPHAN_EXTRA);
       }
       break;
     }
@@ -259,7 +414,7 @@ function handleWatcherEvent(watcher, method, params) {
           __event: 'network',
           targetId: watcher.targetId,
           phase: 'finished',
-          entry: rec,
+          entry: summarizeNetworkRec(rec, false),
           inflight: watcher.inflight.size,
         });
       }
@@ -276,10 +431,42 @@ function handleWatcherEvent(watcher, method, params) {
           __event: 'network',
           targetId: watcher.targetId,
           phase: 'failed',
-          entry: rec,
+          entry: summarizeNetworkRec(rec, false),
           inflight: watcher.inflight.size,
         });
       }
+      break;
+    }
+    case 'Network.webSocketCreated': {
+      setBoundedMap(watcher.wsUrls, params.requestId, params.url || '', MAX_WS_BUF);
+      const entry = { ts: now, dir: 'open', id: params.requestId, url: params.url || '' };
+      pushBounded(watcher.wsBuf, entry, MAX_WS_BUF);
+      broadcast(watcher, { __event: 'ws', targetId: watcher.targetId, entry });
+      break;
+    }
+    case 'Network.webSocketFrameSent':
+    case 'Network.webSocketFrameReceived': {
+      const dir = method === 'Network.webSocketFrameSent' ? 'send' : 'recv';
+      const rawPayload = params.response?.payloadData ?? '';
+      const truncated = rawPayload.length > MAX_WS_PAYLOAD;
+      const entry = {
+        ts: now,
+        dir,
+        id: params.requestId,
+        url: watcher.wsUrls.get(params.requestId) || '',
+        opcode: params.response?.opcode,
+        payload: truncated ? rawPayload.slice(0, MAX_WS_PAYLOAD) : rawPayload,
+        ...(truncated ? { truncated: true, totalLength: rawPayload.length } : {}),
+      };
+      pushBounded(watcher.wsBuf, entry, MAX_WS_BUF);
+      broadcast(watcher, { __event: 'ws', targetId: watcher.targetId, entry });
+      break;
+    }
+    case 'Network.webSocketClosed': {
+      const entry = { ts: now, dir: 'close', id: params.requestId, url: watcher.wsUrls.get(params.requestId) || '' };
+      watcher.wsUrls.delete(params.requestId);
+      pushBounded(watcher.wsBuf, entry, MAX_WS_BUF);
+      broadcast(watcher, { __event: 'ws', targetId: watcher.targetId, entry });
       break;
     }
     case 'Page.frameNavigated': {
@@ -343,9 +530,14 @@ async function startWatch(targetId, { overlay = false } = {}) {
     sessionId,
     startedAt: Date.now(),
     overlayEnabled: false,
+    nextReqSeq: 1,
     consoleBuf: [],
     networkMap: new Map(),
     networkBuf: [],
+    orphanExtraReq: new Map(),
+    orphanExtraRes: new Map(),
+    wsUrls: new Map(),
+    wsBuf: [],
     inflight: new Map(),
     navBuf: [],
     preempted: null,
@@ -389,14 +581,16 @@ async function stopWatch(targetId) {
   return { ok: true, targetId, wasWatching: true };
 }
 
-function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', status = '', clear = false } = {}) {
+function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', status = '', resourceTypes = [], full = false, clear = false } = {}) {
   const since = Number(sinceTs) || 0;
   const filt = filter ? String(filter).toLowerCase() : '';
   const stat = status ? String(status) : '';
+  const typeSet = new Set((resourceTypes || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean));
 
   const includeConsole = kind === 'all' || kind === 'console';
   const includeNetwork = kind === 'all' || kind === 'network';
   const includeNav = kind === 'all' || kind === 'nav';
+  const includeWs = kind === 'all' || kind === 'ws';
 
   const consoleEvents = includeConsole
     ? watcher.consoleBuf.filter((e) => {
@@ -407,18 +601,29 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
     : [];
 
   const networkEvents = includeNetwork
-    ? watcher.networkBuf.filter((e) => {
-        if (since && e.ts < since && (!e.doneTs || e.doneTs < since)) return false;
-        if (filt && !String(e.url).toLowerCase().includes(filt)) return false;
-        if (stat && !String(e.status ?? '').startsWith(stat)) return false;
-        return true;
-      })
+    ? watcher.networkBuf
+        .filter((e) => {
+          if (since && e.ts < since && (!e.doneTs || e.doneTs < since)) return false;
+          if (filt && !String(e.url).toLowerCase().includes(filt)) return false;
+          if (stat && !String(e.status ?? '').startsWith(stat)) return false;
+          if (typeSet.size && !typeSet.has(String(e.resourceType || '').toLowerCase())) return false;
+          return true;
+        })
+        .map((e) => summarizeNetworkRec(e, Boolean(full)))
     : [];
 
   const navEvents = includeNav
     ? watcher.navBuf.filter((e) => {
         if (since && e.ts < since) return false;
         if (filt && !String(e.url).toLowerCase().includes(filt)) return false;
+        return true;
+      })
+    : [];
+
+  const wsEvents = includeWs
+    ? watcher.wsBuf.filter((e) => {
+        if (since && e.ts < since) return false;
+        if (filt && !String(e.url).toLowerCase().includes(filt) && !String(e.payload || '').toLowerCase().includes(filt)) return false;
         return true;
       })
     : [];
@@ -431,8 +636,11 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
     if (includeNetwork) {
       watcher.networkBuf.length = 0;
       watcher.networkMap.clear();
+      watcher.orphanExtraReq.clear();
+      watcher.orphanExtraRes.clear();
     }
     if (includeNav) watcher.navBuf.length = 0;
+    if (includeWs) watcher.wsBuf.length = 0;
   }
 
   return {
@@ -442,6 +650,84 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
     console: consoleEvents,
     network: networkEvents,
     nav: navEvents,
+    ws: wsEvents,
+  };
+}
+
+async function getRequestDetail(watcher, ref, { fetchBody = true, fetchPostData = true } = {}) {
+  const cleanRef = String(ref || '').trim().replace(/^#/, '');
+  if (!cleanRef) throw new Error('Missing request sequence or requestId');
+
+  let rec = null;
+  if (/^\d+$/.test(cleanRef)) {
+    const seq = Number(cleanRef);
+    rec = watcher.networkBuf.find((r) => r.seq === seq) || null;
+  }
+  if (!rec) {
+    // Search newest-first for id prefix match
+    for (let i = watcher.networkBuf.length - 1; i >= 0; i--) {
+      const r = watcher.networkBuf[i];
+      if (String(r.id).startsWith(cleanRef)) {
+        rec = r;
+        break;
+      }
+    }
+  }
+  if (!rec) {
+    throw new Error(`Request "${ref}" not found in buffer (${watcher.networkBuf.length} buffered). Run "chrome-cdp -t <tab> events network" to see IDs.`);
+  }
+
+  let postData = rec.postData;
+  if (fetchPostData && rec.hasPostData && !postData) {
+    try {
+      const res = await daemonSend('Network.getRequestPostData', { requestId: rec.id }, watcher.sessionId, 5000);
+      if (res && typeof res.postData === 'string') {
+        postData = res.postData;
+      }
+    } catch {}
+  }
+
+  let body = null;
+  let base64Encoded = false;
+  let bodyError = null;
+  if (fetchBody && rec.isRedirectHop) {
+    bodyError = 'redirect hop (body belongs to following request)';
+  } else if (fetchBody && !rec.error) {
+    try {
+      const res = await daemonSend('Network.getResponseBody', { requestId: rec.id }, watcher.sessionId, 5000);
+      if (res) {
+        body = res.body;
+        base64Encoded = Boolean(res.base64Encoded);
+      }
+    } catch (err) {
+      bodyError = err.message || String(err);
+    }
+  }
+
+  return {
+    ok: true,
+    request: {
+      seq: rec.seq,
+      id: rec.id,
+      ts: rec.ts,
+      doneTs: rec.doneTs,
+      method: rec.method,
+      url: rec.url,
+      resourceType: rec.resourceType || '',
+      redirectedFrom: rec.redirectedFrom || null,
+      status: rec.status,
+      mime: rec.mime,
+      size: rec.size,
+      error: rec.error,
+      requestHeaders: mergeHeaders(rec.requestHeaders, rec.extraRequestHeaders),
+      postData,
+      responseHeaders: mergeHeaders(rec.responseHeaders, rec.extraResponseHeaders),
+      associatedCookies: rec.associatedCookies || [],
+      blockedCookies: rec.blockedCookies || [],
+      body,
+      base64Encoded,
+      bodyError,
+    },
   };
 }
 
@@ -627,6 +913,7 @@ async function handleControl(client, msg) {
             networkCount: w.networkBuf.length,
             inflightCount: w.inflight.size,
             navCount: w.navBuf.length,
+            wsCount: w.wsBuf.length,
             preempted: w.preempted,
             subscribers: w.subscribers.size,
           });
@@ -646,8 +933,24 @@ async function handleControl(client, msg) {
           sinceTs: msg.sinceTs || 0,
           filter: msg.filter || '',
           status: msg.status || '',
+          resourceTypes: msg.resourceTypes || [],
+          full: Boolean(msg.full),
           clear: Boolean(msg.clear),
         }));
+        return;
+      }
+
+      case 'req': {
+        const w = watchedTabs.get(msg.targetId);
+        if (!w) {
+          reply({ ok: false, notWatched: true, error: `Tab ${msg.targetId} is not being watched. Run "chrome-cdp -t <tab> watch" first.` });
+          return;
+        }
+        const detail = await getRequestDetail(w, msg.ref, {
+          fetchBody: msg.fetchBody !== false,
+          fetchPostData: msg.fetchPostData !== false,
+        });
+        reply(detail);
         return;
       }
 

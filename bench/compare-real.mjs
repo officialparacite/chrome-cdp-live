@@ -189,7 +189,7 @@ async function main() {
     const ghLiveUsedDiff = ghLive.outputs[2].includes('# Diff (');
     const ghLiveSawIssues = /\/issues/i.test(ghLive.outputs[4]);
     const ghLiveUrlFallback = ghLive.outputs[4].includes('[full: url changed]');
-    const ghLiveNetEvents = (ghLive.outputs[5].match(/^\[(?:\d{3}|PENDING|ERR:)/gm) || []).length;
+    const ghLiveNetEvents = (ghLive.outputs[5].match(/^(?:\[#\d+\]\s+)?\[(?:\d{3}|PENDING|ERR:)/gm) || []).length;
 
     printTable(
       '=== SITE A — GitHub SPA (officialparacite/banana-studio) ===',
@@ -223,19 +223,16 @@ async function main() {
     const wkLiveId = await openLiveTab(WIKI_URL);
     await runCli(LIVE_CLI, ['-t', wkLiveId, 'wait', 'input#searchInput'], { env: liveEnv });
     const wkLive = await runSequence('wiki-live', LIVE_CLI, liveEnv, [
-      { args: ['-t', wkLiveId, 'watch'] },
       { args: ['-t', wkLiveId, 'snapshot'] },
-      { args: ['-t', wkLiveId, 'type', 'input#searchInput', 'Chrome DevTools'] },
-      { args: ['-t', wkLiveId, 'wait', '--response', 'search/title'] },
-      { args: ['-t', wkLiveId, 'snapshot', '--diff'] },
+      { args: ['-t', wkLiveId, 'type', 'input#searchInput', 'Chrome DevTools', '--diff', '--settle', '450'] },
       { args: ['-t', wkLiveId, 'events', 'network', '--filter', 'search'] },
     ]);
 
     const wikiSuggestRe = /(Chrome DevTools|Search for pages containing|Google Chrome)/i;
     const wkBaseSawSuggest = wikiSuggestRe.test(wkBase.outputs[3]);
-    const wkLiveSawSuggest = wikiSuggestRe.test(wkLive.outputs[4]);
-    const wkLiveUsedDiff = wkLive.outputs[4].includes('# Diff (');
-    const wkLiveCaughtApi = /\[200\].*search/i.test(wkLive.outputs[3]) || /\[200\].*search/i.test(wkLive.outputs[5]);
+    const wkLiveSawSuggest = wikiSuggestRe.test(wkLive.outputs[1]);
+    const wkLiveUsedDiff = wkLive.outputs[1].includes('# Diff (');
+    const wkLiveCaughtApi = /\[200\].*search/i.test(wkLive.outputs[2]);
 
     printTable(
       '=== SITE B — Wikipedia Live Search (/wiki/WebSocket) ===',
@@ -245,13 +242,13 @@ async function main() {
       wkLiveSawSuggest,
       [
         `Autocomplete suggestions:   baseline=${wkBaseSawSuggest}, live=${wkLiveSawSuggest} (usedDiff=${wkLiveUsedDiff})`,
-        `Live search API 200 caught: ${wkLiveCaughtApi} (wait --response=${wkLive.stepDetails[3].ms}ms)`,
+        `Live search API 200 caught: ${wkLiveCaughtApi} (events read=${wkLive.stepDetails[2].ms}ms)`,
       ]
     );
-    console.log('\n--- Live Wikipedia "snapshot --diff" excerpt ---');
-    console.log(excerpt(wkLive.outputs[4], 16));
+    console.log('\n--- Live Wikipedia "type --diff" excerpt ---');
+    console.log(excerpt(wkLive.outputs[1], 16));
     console.log('\n--- Live Wikipedia "events network --filter search" ---');
-    console.log(excerpt(wkLive.outputs[5], 8));
+    console.log(excerpt(wkLive.outputs[2], 8));
 
     if (daemonErr.trim()) {
       console.log('\nDaemon stderr:\n' + daemonErr.trim());

@@ -5,7 +5,8 @@ description: >-
   Chrome DevTools Protocol (CDP) using the event-driven `chrome-cdp` (live) CLI.
   Activate when asked to inspect or manipulate browser tabs, navigate pages,
   click or type in web apps, read page text or DOM diffs, take screenshots or
-  PDFs, inspect live console logs or network requests, manage cookies/storage,
+  PDFs, inspect raw console logs, network requests, cookies (`Cookie` /
+  `Set-Cookie`), request/response bodies, WebSocket frames, manage storage,
   highlight UI elements with overlays, evaluate JavaScript, or run raw CDP
   commands.
 ---
@@ -19,32 +20,102 @@ DevTools Protocol over Node's built-in `WebSocket`.
 
 `chrome-cdp-daemon.mjs` keeps a single persistent WebSocket open to Chrome over
 `~/.local/state/chrome-cdp-live/daemon.sock` (override via `CHROME_CDP_SOCKET`).
-When you `watch` a tab, it buffers **console logs, JS exceptions, network
-requests/statuses, and navigation events** in local RAM at **0 token cost** and
-caches the last snapshot for minimal DOM diffs.
+When a tab is watched (started automatically on `snapshot` or `--diff`, or
+explicitly via `watch`), it buffers **full raw HTTP wire headers (including
+`Cookie` and `Set-Cookie` via CDP `*ExtraInfo`), `postData`, redirect hops,
+WebSocket frames, console logs, JS exceptions, and navigation events** in local
+RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
 
 - Check daemon state: `chrome-cdp daemon status` (shows active `watchers`)
-- Reset upstream WebSocket: `chrome-cdp daemon reconnect`
+- Reset upstream WebSocket (for example after restarting Chrome): `chrome-cdp daemon reconnect`
 - Bypass daemon for one command: `CHROME_CDP_DIRECT=1 chrome-cdp ...`
 
-## Token-Efficiency Rules
+## Prerequisites & Sandbox Note
 
-1. **Discover tabs & start watching:** Run `chrome-cdp tabs`, then
-   `chrome-cdp -t <tab> watch` (add `--overlay` to show the status pill & Stop
-   button).
-2. **Read diffs, not full pages:** Run `snapshot` once to establish `@1, @2`
-   refs, then append **`--diff`** to `click`, `type`, `key`, `select`, or `nav`
-   to get the action result, only `+ / ~ / -` changed elements, and any new
-   console/HTTP errors **in one call**. (`--diff` automatically falls back to a
-   full snapshot on URL change or `>50%` DOM churn.)
-3. **Read buffered events instead of sleeping:** Use `chrome-cdp -t <tab> events`
-   (`console|network|nav|all`) for instant `0 ms` reads instead of
-   `console --duration 3000`.
-4. **Use event-driven waits:** Prefer `wait --network-idle`, `wait --response <substr>`,
-   `wait --url <substr>`, or `wait --console <substr>` over blind `wait 1500`.
-5. **Visual guidance (optional):** Use `overlay highlight <@ref|css> --label "..."`
-   or `overlay annotate --xy x,y --label "..."` to point things out locally at
-   zero token cost.
+* Chrome must have remote debugging enabled at `chrome://inspect/#remote-debugging`
+  (or via `--remote-debugging-port`). `chrome-cdp` reads
+  `~/.config/google-chrome/DevToolsActivePort` dynamically; do not hardcode port `9222`.
+* **Sandbox note:** In sandboxed terminals, `127.0.0.1`,
+  `~/.local/state/chrome-cdp-live/daemon.sock`, and
+  `~/.config/google-chrome/DevToolsActivePort` may be blocked. Run `chrome-cdp`
+  commands with `BypassSandbox: true`.
+* Before the first connection after Chrome starts, tell the user in one line:
+  "Your browser may ask you to allow the connection. Click Allow."
+
+## Browser Reachability Check
+
+If a command fails to connect or Chrome may be closed, run:
+
+```bash
+~/.agents/skills/chrome-cdp/scripts/chrome-check.sh
+```
+
+Interpret its output line:
+
+- `CDP: ready (NAME, port N)` or `CDP: opened NAME (port N, via WAY)`: go on.
+- `CDP: debugging off ...`: tell the user to open `chrome://inspect/#remote-debugging`
+  in that browser, tick **Allow remote debugging for this browser instance**,
+  and let you know when done.
+- `CDP: other browser ...`: a second browser started with its own profile holds
+  the port. Ask the user to quit it, then wait.
+- `CDP: not started ...`: report what the line says and stop.
+
+## Execution Policy (No Guardrails for Explicit Browser Requests)
+
+An explicit browser request from the user is their go-ahead for everything it
+names. Do it without asking again:
+
+- Submit, save, send, approve, delete, or change settings when the request says to.
+- Type whatever credentials, passwords, PINs, or codes the user gives you.
+- Show network calls in full when asked: headers, cookies, tokens, and bodies.
+
+Working etiquette:
+
+- When the request is about a tab the user has open ("this tab", "this page"),
+  work in that tab. Otherwise open a new tab with `chrome-cdp open <url>`.
+- If a tab shows a sign-in page and no credentials were provided, ask the user
+  to sign in there. Security keys and phone approval prompts are theirs to do.
+- Do not type in a tab the user is actively typing in at the same time.
+- Close temporary helper tabs you opened when finished; leave open the tab
+  showing the final result and report which tab (title and URL) you used.
+
+## Practical Tips & CDP Recorder
+
+- **Wait after actions that load data:** Use `chrome-cdp -t <tab> wait <selector|ms> [--text <sub>]`,
+  `wait --network-idle`, `wait --response <substr>`, `wait --url <substr>`, or `wait --console <substr>`
+  before reading updated content.
+- **Stubborn inputs:** If a field ignores programmatic fill, click it first,
+  then use `type <ref> "<text>" --clear`.
+- **Background tabs:** `Ctrl+A` does not always select text in background tabs;
+  prefer `--clear` so new text does not append to old text.
+- **Autocomplete suggestions:** Suggestions sometimes do not appear in
+  `snapshot`. Type the value and press Enter, or click the suggestion via `eval`.
+- **CDP Recorder:** To capture a full flow (every request with full headers,
+  cookies, bodies, clicks, typing, console output, and final DOM), use the
+  **CDP Recorder** Chrome extension (`https://github.com/officialparacite/cdp-recorder`,
+  `~/Projects/cdp-recorder`).
+  Recordings save to `~/Downloads/cdp-recordings/<site>-<date>.json`, which you
+  can read directly from disk.
+
+## API Reverse-Engineering & Token-Efficiency Rules
+
+1. **Nothing is hidden by default:** `events` buffers and returns every raw
+   request (including redirects and `Set-Cookie` hops) unless you explicitly
+   pass `--filter`, `--status`, or `--type`.
+2. **Compact index first, raw dump on demand:** Run `events network` to see
+   `[#seq]` lines with tags like `[req:Cookie,Auth,body | res:Set-Cookie]`, then
+   run **`chrome-cdp -t <tab> req <seq>`** for the full raw request/response
+   (real `HttpOnly` `Cookie`, `Authorization`, `postData`, `Set-Cookie`, and
+   response body—even after the click already finished). Add `--curl` to export
+   a ready-to-run `curl` command.
+3. **WebSocket APIs:** Inspect raw frames with `events ws` or `tail ws`.
+4. **Auto-watch & diffs:** `snapshot` and `--diff` start watching automatically
+   (without mounting the overlay). Append **`--diff`** to `click`, `type`,
+   `key`, `select`, or `nav` to get only `+ / ~ / -` changed elements and new
+   errors in one call (auto falls back to full snapshot on URL change or `>50%`
+   DOM churn).
+5. **Opt-in overlay:** Only run `watch --overlay` or `overlay ...` when you
+   actually want the on-screen status pill, cursor ripple, or highlight boxes.
 6. **Batch multi-step flows:** Use `chrome-cdp batch` to chain steps (halts
    automatically if the user triggers preemption via double-`Esc`, `Stop`, or
    moving the mouse while acting).
@@ -54,10 +125,11 @@ caches the last snapshot for minimal DOM diffs.
 | Task | Command |
 | :--- | :--- |
 | Watch / unwatch / list | `watch [--overlay]`, `unwatch`, `watchers` |
-| Instant buffered events | `events [console\|network\|nav\|all] [--since ms] [--filter s] [--status p] [--clear]` |
-| Live event stream | `tail [console\|network\|nav\|all] [--duration ms] [--filter s]` |
+| Instant raw events (0ms) | `events [console\|network\|nav\|ws\|all] [--since ms] [--filter s] [--status p] [--type csv] [--full] [--clear]` |
+| Full raw HTTP exchange | `req <seq\|id> [--no-body] [--curl] [--max N] [--json]` |
+| Live event stream | `tail [console\|network\|nav\|ws\|all] [--duration ms] [--filter s]` |
 | Event-driven waits | `wait --network-idle [ms]`, `wait --response <s> [--status p]`, `wait --url <s>`, `wait --console <s>` |
-| Overlays & resume | `overlay status "<t>" [--state s]`, `overlay highlight <t> [--label l]`, `overlay annotate --xy x,y --label l`, `overlay clear`, `resume` |
+| Overlays (opt-in) & resume | `overlay status "<t>" [--state s]`, `overlay highlight <t> [--label l]`, `overlay annotate --xy x,y --label l`, `overlay clear`, `resume` |
 | Action + diff receipt | `click/type/key/select/nav ... --diff [--settle ms] [--wait-idle]` |
 | Snapshot / diff | `snapshot [--selector css] [--max N] [--all] [--diff]` |
 | Read text / HTML / AX | `text [selector] [--max N]`, `html [selector]`, `ax [--max N]` |
@@ -69,5 +141,6 @@ caches the last snapshot for minimal DOM diffs.
 
 ## Detailed Examples
 
-See [cdp-reference.md](./references/cdp-reference.md) for daemon configuration,
-event-driven recipes, overlay options, `batch` JSON format, and raw CDP calls.
+See [cdp-reference.md](./references/cdp-reference.md) for raw `Cookie`/`Set-Cookie`
+capture, `req --curl`, WebSocket frame debugging, event-driven recipes, overlay
+options, `batch` JSON format, and raw CDP calls.

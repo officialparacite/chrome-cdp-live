@@ -26,7 +26,7 @@ const VALUE_FLAGS = new Set([
   'tab', 'timeout', 'max', 'selector', 'text', 'xy', 'button',
   'format', 'quality', 'duration', 'filter', 'status',
   'domain', 'name', 'value', 'url', 'width', 'height', 'dpr', 'ua',
-  'since', 'label', 'color', 'ttl', 'state', 'settle', 'response', 'console',
+  'since', 'label', 'color', 'ttl', 'state', 'settle', 'response', 'console', 'type',
 ]);
 
 const OPTIONAL_NUM_FLAGS = new Set(['network-idle']);
@@ -124,9 +124,102 @@ function formatEvalValue(value) {
 }
 
 function formatNetworkLine(r) {
+  const seq = r.seq !== undefined ? `[#${r.seq}] ` : '';
   const st = r.error ? `ERR:${r.error}` : (r.status ?? 'PENDING');
-  const meta = [r.mime, r.size ? `${r.size}B` : ''].filter(Boolean).join(', ');
-  return `[${st}] ${r.method} ${r.url}${meta ? ` (${meta})` : ''}`;
+  const meta = [r.resourceType, r.mime, r.size ? `${r.size}B` : ''].filter(Boolean).join(', ');
+  const reqTags = [];
+  if (r.hasCookie) reqTags.push('Cookie');
+  if (r.hasAuth) reqTags.push('Auth');
+  if (r.hasPostData) reqTags.push('body');
+  const resTags = [];
+  if (r.hasSetCookie) resTags.push('Set-Cookie');
+  const tagParts = [];
+  if (reqTags.length) tagParts.push(`req:${reqTags.join(',')}`);
+  if (resTags.length) tagParts.push(`res:${resTags.join(',')}`);
+  const tags = tagParts.length ? ` [${tagParts.join(' | ')}]` : '';
+  const redir = r.redirectedFrom ? ` (redirected)` : '';
+  return `${seq}[${st}] ${r.method} ${r.url}${meta ? ` (${meta})` : ''}${redir}${tags}`;
+}
+
+function formatWsLine(e) {
+  if (e.dir === 'open' || e.dir === 'close') {
+    return `[ws:${e.dir}] ${e.url || e.id}`;
+  }
+  const trunc = e.truncated ? ` [truncated, ${e.totalLength} chars]` : '';
+  return `[ws:${e.dir}] ${e.url || e.id} ${e.payload}${trunc}`;
+}
+
+function formatHeadersBlock(headers) {
+  const entries = Object.entries(headers || {});
+  if (!entries.length) return '  (none)';
+  const lines = [];
+  for (const [k, v] of entries) {
+    const valStr = String(v ?? '');
+    if (valStr.includes('\n')) {
+      for (const part of valStr.split(/\r?\n/)) {
+        if (part !== '') lines.push(`  ${k}: ${part}`);
+      }
+    } else {
+      lines.push(`  ${k}: ${valStr}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatRequestDetail(req, maxChars = 0) {
+  const st = req.error ? `ERR:${req.error}` : (req.status ?? 'PENDING');
+  const meta = [req.resourceType, req.mime, req.size ? `${req.size}B` : ''].filter(Boolean).join(', ');
+  const lines = [`[#${req.seq}] ${req.method} ${req.url} -> ${st}${meta ? ` (${meta})` : ''}`];
+  if (req.redirectedFrom) lines.push(`Redirected from: ${req.redirectedFrom}`);
+  lines.push('\n--- Request Headers ---');
+  lines.push(formatHeadersBlock(req.requestHeaders));
+  if (req.postData !== null && req.postData !== undefined && req.postData !== '') {
+    lines.push('\n--- Request Body ---');
+    lines.push(maxChars > 0 ? truncateText(req.postData, maxChars) : req.postData);
+  }
+  lines.push('\n--- Response Headers ---');
+  lines.push(formatHeadersBlock(req.responseHeaders));
+  if (req.blockedCookies && req.blockedCookies.length) {
+    lines.push('\n--- Blocked Cookies ---');
+    lines.push(JSON.stringify(req.blockedCookies, null, 2));
+  }
+  lines.push('\n--- Response Body ---');
+  if (req.body !== null && req.body !== undefined) {
+    if (req.base64Encoded) {
+      lines.push(`[base64, ${req.body.length} chars]`);
+    } else {
+      lines.push(maxChars > 0 ? truncateText(req.body, maxChars) : req.body);
+    }
+  } else if (req.bodyError) {
+    lines.push(`(unavailable: ${req.bodyError})`);
+  } else {
+    lines.push('(empty)');
+  }
+  return lines.join('\n');
+}
+
+function shQuote(str) {
+  return `'${String(str).replace(/'/g, `'\\''`)}'`;
+}
+
+function formatCurl(req) {
+  const parts = [`curl -X ${shQuote(req.method || 'GET')} ${shQuote(req.url)}`];
+  for (const [k, v] of Object.entries(req.requestHeaders || {})) {
+    const lk = k.toLowerCase();
+    if (lk.startsWith(':') || lk === 'content-length') continue;
+    const valStr = String(v ?? '');
+    if (valStr.includes('\n')) {
+      for (const part of valStr.split(/\r?\n/)) {
+        if (part !== '') parts.push(`  -H ${shQuote(`${k}: ${part}`)}`);
+      }
+    } else {
+      parts.push(`  -H ${shQuote(`${k}: ${valStr}`)}`);
+    }
+  }
+  if (req.postData !== null && req.postData !== undefined && req.postData !== '') {
+    parts.push(`  --data-raw ${shQuote(req.postData)}`);
+  }
+  return parts.join(' \\\n');
 }
 
 function formatConsoleLine(e) {
@@ -1025,6 +1118,9 @@ async function waitForNetworkIdle(client, targetId, quietMs, timeoutMs) {
 }
 
 async function appendDiffReceipt(client, targetId, sessionId, baseText, flags, beforeTs) {
+  if (client.isDaemon) {
+    try { await ensureWatched(client, targetId, { overlay: false }); } catch {}
+  }
   const settleMs = flags.settle !== undefined ? Number(flags.settle) : 150;
   if (flags['wait-idle'] && client.isDaemon) {
     try {
@@ -1103,12 +1199,14 @@ Global flags:
   -h, --help           Show this help
 
 Realtime commands (daemon):
-  watch [--overlay]                  Start live console/network/nav event watcher on tab
+  watch [--overlay]                  Start live raw HTTP/WS/console/nav watcher (overlay opt-in)
   unwatch                            Stop watching tab
   watchers                           List active watched tabs and buffer counts
-  events [console|network|nav|all] [--since <ms>] [--filter <s>] [--status <p>] [--clear]
-                                     Instant read of buffered events (0ms wait)
-  tail [console|network|nav|all] [--duration <ms>] [--filter <s>]
+  events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <p>] [--type <csv>] [--full] [--clear]
+                                     Instant raw read of buffered events (0ms wait; nothing hidden by default)
+  req <seq|requestId> [--no-body] [--curl] [--max <n>] [--json]
+                                     Full raw request/response (incl. Cookie, Set-Cookie, postData, body)
+  tail [console|network|nav|ws|all] [--duration <ms>] [--filter <s>]
                                      Stream live browser events as they happen
   overlay status "<text>" [--state idle|watching|acting|paused]
   overlay annotate --xy x,y [--width w] [--height h] --label "<t>" [--color #hex] [--ttl ms]
@@ -1209,7 +1307,7 @@ async function runCommand(ctx, cmd, args, flags) {
       const lines = res.watchers.map((w) => {
         const pre = w.preempted ? ` PAUSED(${w.preempted.reason})` : '';
         const ov = w.overlayEnabled ? ' overlay' : '';
-        return `${w.targetId.slice(0, 8)} | console=${w.consoleCount} net=${w.networkCount} inflight=${w.inflightCount} nav=${w.navCount} subs=${w.subscribers}${ov}${pre}`;
+        return `${w.targetId.slice(0, 8)} | console=${w.consoleCount} net=${w.networkCount} inflight=${w.inflightCount} ws=${w.wsCount || 0} nav=${w.navCount} subs=${w.subscribers}${ov}${pre}`;
       });
       return { text: lines.join('\n') };
     }
@@ -1217,10 +1315,11 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'events': {
       requireDaemon(client, 'events');
       const kind = (args[0] || 'all').toLowerCase();
-      if (!['all', 'console', 'network', 'nav'].includes(kind)) {
-        throw new Error('Usage: chrome-cdp events [console|network|nav|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--clear]');
+      if (!['all', 'console', 'network', 'nav', 'ws'].includes(kind)) {
+        throw new Error('Usage: chrome-cdp events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--type <csv>] [--full] [--clear]');
       }
       const target = await resolveTab(client, flags.tab);
+      const resourceTypes = flags.type ? String(flags.type).split(',').map((s) => s.trim()).filter(Boolean) : [];
       const res = await client.control({
         __daemon: 'events',
         targetId: target.targetId,
@@ -1228,23 +1327,51 @@ async function runCommand(ctx, cmd, args, flags) {
         sinceTs: flags.since ? Number(flags.since) : 0,
         filter: flags.filter || '',
         status: flags.status || '',
+        resourceTypes,
+        full: Boolean(flags.full),
         clear: Boolean(flags.clear),
       });
       if (!res.ok) throw new Error(res.error || 'Failed to read events');
       if (flags.json) return { output: res };
       const lines = [];
       for (const e of res.console || []) lines.push(formatConsoleLine(e));
-      for (const r of res.network || []) lines.push(formatNetworkLine(r));
+      for (const r of res.network || []) {
+        if (flags.full) {
+          lines.push(formatRequestDetail({ ...r, body: undefined, bodyError: 'use "chrome-cdp req <seq>" for response body' }, 0));
+        } else {
+          lines.push(formatNetworkLine(r));
+        }
+      }
       for (const n of res.nav || []) lines.push(formatNavLine(n));
+      for (const w of res.ws || []) lines.push(formatWsLine(w));
       if (!lines.length) return { text: `(no buffered ${kind} events; inflight=${res.inflight})` };
-      return { text: lines.join('\n') };
+      return { text: lines.join(flags.full ? '\n\n' : '\n') };
+    }
+
+    case 'req': {
+      requireDaemon(client, 'req');
+      const ref = args[0];
+      if (!ref) throw new Error('Usage: chrome-cdp req <seq|requestId> [--no-body] [--curl] [--max <chars>] [--json]');
+      const target = await resolveTab(client, flags.tab);
+      const res = await client.control({
+        __daemon: 'req',
+        targetId: target.targetId,
+        ref,
+        fetchBody: !flags['no-body'] && !flags.curl,
+        fetchPostData: true,
+      }, timeoutMs);
+      if (!res.ok) throw new Error(res.error || 'Failed to load request detail');
+      if (flags.json) return { output: res.request };
+      if (flags.curl) return { text: formatCurl(res.request) };
+      const maxChars = flags.max ? Number(flags.max) : 0;
+      return { text: formatRequestDetail(res.request, maxChars) };
     }
 
     case 'tail': {
       requireDaemon(client, 'tail');
       const kind = (args[0] || 'all').toLowerCase();
-      if (!['all', 'console', 'network', 'nav'].includes(kind)) {
-        throw new Error('Usage: chrome-cdp tail [console|network|nav|all] [--duration <ms>] [--filter <s>]');
+      if (!['all', 'console', 'network', 'nav', 'ws'].includes(kind)) {
+        throw new Error('Usage: chrome-cdp tail [console|network|nav|ws|all] [--duration <ms>] [--filter <s>]');
       }
       const target = await resolveTab(client, flags.tab);
       const filter = flags.filter ? String(flags.filter).toLowerCase() : '';
@@ -1285,6 +1412,9 @@ async function runCommand(ctx, cmd, args, flags) {
           } else if (ev.__event === 'nav') {
             if (filter && !String(ev.entry.url).toLowerCase().includes(filter)) return;
             line = formatNavLine(ev.entry);
+          } else if (ev.__event === 'ws') {
+            if (filter && !String(ev.entry.url).toLowerCase().includes(filter) && !String(ev.entry.payload || '').toLowerCase().includes(filter)) return;
+            line = formatWsLine(ev.entry);
           }
           if (line) console.log(flags.json ? JSON.stringify(ev) : line);
         });
@@ -1640,6 +1770,9 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'snapshot':
     case 'elements': {
       const { targetId, sessionId } = await needSession();
+      if (client.isDaemon) {
+        try { await ensureWatched(client, targetId, { overlay: false }); } catch {}
+      }
       const prev = flags.diff ? await getCachedSnapshot(client, targetId, sessionId) : null;
       const curr = await collectSnapshot(client, sessionId, {
         rootSelector: flags.selector || '',
