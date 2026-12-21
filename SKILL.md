@@ -119,7 +119,7 @@ Working etiquette:
 5. **Batch multi-step flows:** Use `chrome-cdp-live batch` to chain steps (halts
    automatically if the user clicks `Stop` or double-taps `Esc`).
 6. **Local System-One decision model (optional, 0 cloud tokens):** When Ollama
-   is running (`pplx-decider-flash:4b` default), use `decide --goal "..." [--act]`,
+   is running (`tev1:0.8b` default, 100% GPU), use `decide --goal "..." [--act]`,
    `triage-net --goal "..."` (ranks raw buffered requests without hiding any),
    and `check "<yes/no question>"` for fast single-forward-pass GPU decisions.
 

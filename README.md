@@ -41,7 +41,7 @@ Check state anytime with `chrome-cdp-live daemon status`.
 - `scripts/chrome-cdp-live.mjs` — CLI client (`chrome-cdp-live`)
 - `scripts/chrome-cdp-live-daemon.mjs` — persistent Unix-socket multiplexer & raw HTTP/WS watcher daemon (`~/.local/state/chrome-cdp-live/daemon.sock`)
 - `scripts/chrome-cdp-live-overlay.mjs` — opt-in Shadow-DOM visual cursor/highlight overlay & preemption detector (`Stop` button + double-`Esc`)
-- `scripts/chrome-cdp-live-decide.mjs` — local System-One decision-model client (Ollama `/v1/systemone`, default `pplx-decider-flash:4b`)
+- `scripts/chrome-cdp-live-decide.mjs` — local System-One decision-model client (Ollama `/v1/systemone`, default `tev1:0.8b`)
 - `scripts/chrome-check.sh` — browser reachability check
 - `systemd/chrome-cdp-live-daemon.service` — portable user systemd unit template
 - `bench/compare.mjs` — local 80-element app, raw `Cookie`/`Set-Cookie`/redirect/`--curl`, wait & overlay benchmark
@@ -66,7 +66,7 @@ Check state anytime with `chrome-cdp-live daemon status`.
   movement never pauses).
 - **Local decision model (`decide`, `triage-net`, `check`)**: optional
   single-forward-pass routing, API traffic ranking, and yes/no checks via
-  Ollama's `/v1/systemone` endpoint (`pplx-decider-flash:4b` default, 0 cloud tokens).
+  Ollama's `/v1/systemone` endpoint (`tev1:0.8b` default, 100% GPU, 0 cloud tokens).
 
 ## Run side-by-side benchmarks
 

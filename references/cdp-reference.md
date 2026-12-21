@@ -103,12 +103,12 @@ When `--overlay` is active on a watched tab:
 ## Local Decision Model (`decide`, `triage-net`, `check`)
 
 Uses Ollama's single-forward-pass `POST /v1/systemone` endpoint (no prose
-generation, 0 cloud tokens). Default model: `pplx-decider-flash:4b` (fits in
-4 GB VRAM on RTX 3050 Ti with Q4_K_M quantization).
+generation, 0 cloud tokens). Default model: `tev1:0.8b` (833 MB, 100% GPU on
+4 GB VRAM RTX 3050 Ti, 8K context, ~26–42 ms decisions).
 
 Env vars:
 * `OLLAMA_HOST` (default `http://127.0.0.1:11434`)
-* `CHROME_CDP_DECIDE_MODEL` (default `pplx-decider-flash:4b`)
+* `CHROME_CDP_DECIDE_MODEL` (default `tev1:0.8b`)
 
 ```bash
 # Pick (and optionally click) the best @ref for a goal

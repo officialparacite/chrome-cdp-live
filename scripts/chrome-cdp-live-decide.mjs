@@ -3,11 +3,11 @@
  * models via Ollama's POST /v1/systemone endpoint (single forward pass, zero
  * prose generation, zero cloud tokens).
  *
- * Designed for RTX 3050 Ti (4 GB VRAM): defaults to pplx-decider-flash:4b.
+ * Designed for RTX 3050 Ti (4 GB VRAM): defaults to tev1:0.8b (100% GPU, 8K ctx).
  */
 
 export const DEFAULT_OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
-export const DEFAULT_DECIDE_MODEL = process.env.CHROME_CDP_DECIDE_MODEL || 'pplx-decider-flash:4b';
+export const DEFAULT_DECIDE_MODEL = process.env.CHROME_CDP_DECIDE_MODEL || 'tev1:0.8b';
 const MAX_CHOICE_OPTS = 25; // Ollama /v1/systemone allows 2-26 options (leaving 1 slot for 'none')
 const MAX_TRIAGE_BATCH = 25;
 
