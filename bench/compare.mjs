@@ -336,8 +336,8 @@ async function main() {
     const ovAnn = await runCli(LIVE_CLI, ['-t', liveTabId, 'overlay', 'annotate', '--xy', '120,80', '--label', 'Here'], { env: liveEnv });
     const ovCheck = await runCli(LIVE_CLI, ['-t', liveTabId, 'eval', 'window.__cdpOverlay.getState()'], { env: liveEnv });
     const ovClear = await runCli(LIVE_CLI, ['-t', liveTabId, 'overlay', 'clear'], { env: liveEnv });
-    // Trigger simulated preemption via __cdpNotify
-    await runCli(LIVE_CLI, ['-t', liveTabId, 'eval', "window.__cdpOverlay.notifyPreempt('mouse_move')"], { env: liveEnv });
+    // Trigger simulated preemption via __cdpNotify (Stop button / double-Esc)
+    await runCli(LIVE_CLI, ['-t', liveTabId, 'eval', "window.__cdpOverlay.notifyPreempt('stop_button')"], { env: liveEnv });
     const batchHalted = await runCli(LIVE_CLI, ['-t', liveTabId, 'batch'], {
       env: liveEnv,
       stdin: JSON.stringify([
@@ -359,7 +359,7 @@ async function main() {
       && ovAnn.code === 0
       && ovState.annotations >= 4 // box + label + circle + label
       && ovClear.code === 0
-      && batchHaltedObj.stopped === true && batchHaltedObj.reason === 'mouse_move'
+      && batchHaltedObj.stopped === true && batchHaltedObj.reason === 'stop_button'
       && resumeRes.code === 0
       && Array.isArray(batchAfterObj) && batchAfterObj[0].result === '42';
     results.test5 = {

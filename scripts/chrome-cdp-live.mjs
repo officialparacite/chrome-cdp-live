@@ -17,6 +17,13 @@ import {
   overlayMarkAgentInput,
   overlayStatus,
 } from './chrome-cdp-live-overlay.mjs';
+import {
+  DEFAULT_DECIDE_MODEL,
+  DEFAULT_OLLAMA_HOST,
+  checkPage,
+  decideElement,
+  triageNetwork,
+} from './chrome-cdp-live-decide.mjs';
 
 const DEFAULT_TIMEOUT = 15000;
 const CONNECT_TIMEOUT = 30000;
@@ -27,6 +34,7 @@ const VALUE_FLAGS = new Set([
   'format', 'quality', 'duration', 'filter', 'status',
   'domain', 'name', 'value', 'url', 'width', 'height', 'dpr', 'ua',
   'since', 'label', 'color', 'ttl', 'state', 'settle', 'response', 'console', 'type',
+  'goal', 'model', 'ollama', 'threshold', 'top',
 ]);
 
 const OPTIONAL_NUM_FLAGS = new Set(['network-idle']);
@@ -762,19 +770,27 @@ async function resolveElementCenter(client, sessionId, target, textMatch, xy) {
     const found = ${buildElementLookupExpr(target, textMatch)};
     if (found.error) return found;
     const el = found.el;
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    return new Promise((resolve) => setTimeout(() => {
-      const r = el.getBoundingClientRect();
+    const preRect = el.getBoundingClientRect();
+    const inView = preRect.width > 0 && preRect.height > 0
+      && preRect.top >= 0 && preRect.left >= 0
+      && preRect.bottom <= window.innerHeight && preRect.right <= window.innerWidth;
+    const buildResult = (r) => {
       if (r.width === 0 || r.height === 0) {
-        resolve({ error: 'Element has zero bounding box (hidden or collapsed).' });
-        return;
+        return { error: 'Element has zero bounding box (hidden or collapsed).' };
       }
-      resolve({
+      return {
         x: r.left + r.width / 2,
         y: r.top + r.height / 2,
         tag: el.tagName.toLowerCase(),
         text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 60),
-      });
+      };
+    };
+    if (inView) {
+      return buildResult(preRect);
+    }
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return new Promise((resolve) => setTimeout(() => {
+      resolve(buildResult(el.getBoundingClientRect()));
     }, 50));
   })()`;
 
@@ -1214,6 +1230,14 @@ Realtime commands (daemon):
   overlay clear [--destroy]
   resume                             Clear user preemption pause on tab
 
+Local decision-model commands (Ollama /v1/systemone, 0 cloud tokens):
+  decide [--goal "<g>" | <g>] [--act] [--diff] [--settle <ms>] [--selector <css>] [--max <n>] [--model <m>] [--ollama <url>]
+                                     Pick (and optionally click) the best @ref from snapshot
+  triage-net [--goal "<g>" | <g>] [--top 15] [--threshold 0.4] [--since <ms>] [--filter <s>] [--status <p>] [--type <csv>] [--model <m>] [--ollama <url>]
+                                     Score buffered raw network requests locally by relevance
+  check "<question>" [--selector <css>] [--max 4000] [--model <m>] [--ollama <url>]
+                                     Fast yes/no (noul) check on current page text
+
 Commands:
   version                            Show Chrome product & CDP protocol version
   tabs | ls [--all]                  List open page tabs (or all targets)
@@ -1257,6 +1281,8 @@ Commands:
 Env:
   CHROME_CDP_LIVE_SOCKET Unix socket path (default ~/.local/state/chrome-cdp-live/daemon.sock)
   CHROME_CDP_SOCKET      Legacy alias for CHROME_CDP_LIVE_SOCKET
+  OLLAMA_HOST            Ollama endpoint for decide/triage-net/check (default ${DEFAULT_OLLAMA_HOST})
+  CHROME_CDP_DECIDE_MODEL Default decision model (default ${DEFAULT_DECIDE_MODEL})
   CHROME_CDP_DIRECT      Set to 1 to bypass the persistent daemon
   CHROME_CDP_URL         Direct ws:// URL override
   CHROME_CDP_PORT        Use http://127.0.0.1:<port>/json/version
@@ -1478,6 +1504,105 @@ async function runCommand(ctx, cmd, args, flags) {
         await evalInSession(client, sessionId, `window.__cdpPreempted = null; if (window.__cdpOverlay) window.__cdpOverlay.setStatus('Watching', 'watching'); true`, { awaitPromise: false });
       } catch {}
       return { text: `Resumed ${target.targetId.slice(0, 8)}` };
+    }
+
+    case 'decide': {
+      const goal = flags.goal ? String(flags.goal) : args.join(' ').trim();
+      if (!goal) throw new Error('Usage: chrome-cdp-live decide --goal "<goal>" [--act] [--diff] [--settle <ms>] [--model <m>] [--ollama <url>]');
+      const { targetId, sessionId } = await needSession();
+      if (client.isDaemon) {
+        try { await ensureWatched(client, targetId, { overlay: false }); } catch {}
+      }
+      const snap = await collectSnapshot(client, sessionId, {
+        rootSelector: flags.selector || '',
+        max: flags.max ? Number(flags.max) : 120,
+        showAll: Boolean(flags.all),
+      });
+      await setCachedSnapshot(client, targetId, sessionId, snap);
+      const decision = await decideElement({
+        snapshot: snap,
+        goal,
+        host: flags.ollama || DEFAULT_OLLAMA_HOST,
+        model: flags.model || DEFAULT_DECIDE_MODEL,
+        timeoutMs,
+      });
+      const pct = Math.round((decision.confidence || 0) * 100);
+      const itemText = decision.item ? formatSnapshotItem(decision.item) : '(no matching element)';
+      const summary = `Decision: ${decision.ref} (${pct}%, ${decision.latencyMs}ms, ${decision.passes} pass${decision.passes === 1 ? '' : 'es'}) — ${itemText}`;
+
+      if (flags.act && decision.ref !== 'none') {
+        const beforeTs = Date.now();
+        const pt = await resolveElementCenter(client, sessionId, decision.ref, '', undefined);
+        await maybeMarkOverlayBeforeMouse(client, sessionId, pt.x, pt.y);
+        await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId, timeoutMs);
+        await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
+        await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
+        await maybeShowOverlayCursor(client, sessionId, pt.x, pt.y, true);
+        const baseText = `${summary}\nClicked ${pt.desc}`;
+        if (flags.diff) return appendDiffReceipt(client, targetId, sessionId, baseText, flags, beforeTs);
+        if (flags.json) return { output: { ...decision, clicked: pt.desc } };
+        return { text: baseText };
+      }
+      if (flags.json) return { output: decision };
+      return { text: summary };
+    }
+
+    case 'triage-net': {
+      requireDaemon(client, 'triage-net');
+      const goal = flags.goal ? String(flags.goal) : args.join(' ').trim();
+      if (!goal) throw new Error('Usage: chrome-cdp-live triage-net --goal "<goal>" [--top 15] [--threshold 0.4] [--filter <s>] [--status <p>] [--type <csv>]');
+      const target = await resolveTab(client, flags.tab);
+      const resourceTypes = flags.type ? String(flags.type).split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const evRes = await client.control({
+        __daemon: 'events',
+        targetId: target.targetId,
+        kind: 'network',
+        sinceTs: flags.since ? Number(flags.since) : 0,
+        filter: flags.filter || '',
+        status: flags.status || '',
+        resourceTypes,
+      });
+      if (!evRes.ok) throw new Error(evRes.error || 'Failed to read buffered network events');
+      const result = await triageNetwork({
+        requests: evRes.network || [],
+        goal,
+        host: flags.ollama || DEFAULT_OLLAMA_HOST,
+        model: flags.model || DEFAULT_DECIDE_MODEL,
+        threshold: flags.threshold !== undefined ? Number(flags.threshold) : 0.4,
+        top: flags.top ? Number(flags.top) : 15,
+        timeoutMs,
+      });
+      if (flags.json) return { output: result };
+      if (!result.scored.length) return { text: '(no buffered network requests to triage)' };
+      const lines = result.scored.map((s) => `[${s.score.toFixed(2)}] ${formatNetworkLine(s.request)}`);
+      lines.push(`# Scored ${result.totalEvaluated} request(s) in ${result.latencyMs}ms (${result.passes} pass${result.passes === 1 ? '' : 'es'}) via ${result.model}`);
+      return { text: lines.join('\n') };
+    }
+
+    case 'check': {
+      const question = flags.goal ? String(flags.goal) : args.join(' ').trim();
+      if (!question) throw new Error('Usage: chrome-cdp-live check "<yes/no question>" [--selector <css>] [--max 4000] [--model <m>] [--ollama <url>]');
+      const selector = flags.selector || 'body';
+      const max = flags.max ? Number(flags.max) : 4000;
+      const { sessionId } = await needSession();
+      const info = await evalInSession(client, sessionId, `(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { error: 'No element matching selector: ' + ${JSON.stringify(selector)} };
+        const raw = (el.innerText ?? el.textContent ?? '').replace(/\\n{3,}/g, '\\n\\n').trim();
+        return { title: document.title, url: location.href, text: raw.slice(0, ${JSON.stringify(max)}) };
+      })()`);
+      if (info.value?.error) throw new Error(info.value.error);
+      const res = await checkPage({
+        title: info.value.title,
+        url: info.value.url,
+        text: info.value.text,
+        question,
+        host: flags.ollama || DEFAULT_OLLAMA_HOST,
+        model: flags.model || DEFAULT_DECIDE_MODEL,
+        timeoutMs,
+      });
+      if (flags.json) return { output: res };
+      return { text: `${res.yes ? 'YES' : 'NO'} (${res.score.toFixed(2)}, ${res.latencyMs}ms via ${res.model})` };
     }
 
     case 'version': {

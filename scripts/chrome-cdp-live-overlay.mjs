@@ -207,19 +207,7 @@ export const OVERLAY_BOOTSTRAP_SCRIPT = `(() => {
     }
   };
 
-  const onMouseMove = (e) => {
-    if (!e.isTrusted || state !== 'acting') return;
-    const pt = window.__cdpLastAgentPt;
-    const now = Date.now();
-    if (pt && now - pt.ts <= 250) {
-      const dist = Math.hypot(e.clientX - pt.x, e.clientY - pt.y);
-      if (dist <= 18) return;
-    }
-    notifyPreempt('mouse_move');
-  };
-
   window.addEventListener('keydown', onKeyDown, true);
-  window.addEventListener('mousemove', onMouseMove, true);
 
   function showCursor(x, y, pulse = false) {
     mount();
@@ -315,7 +303,6 @@ export const OVERLAY_BOOTSTRAP_SCRIPT = `(() => {
   function destroy() {
     clear();
     window.removeEventListener('keydown', onKeyDown, true);
-    window.removeEventListener('mousemove', onMouseMove, true);
     host.remove();
     delete window.__cdpOverlay;
   }

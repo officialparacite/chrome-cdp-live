@@ -117,16 +117,19 @@ Working etiquette:
    errors in one call (auto falls back to full snapshot on URL change or `>50%`
    DOM churn).
 5. **Batch multi-step flows:** Use `chrome-cdp-live batch` to chain steps (halts
-   automatically if the user triggers preemption via double-`Esc`, `Stop`, or
-   moving the mouse while acting).
+   automatically if the user clicks `Stop` or double-taps `Esc`).
+6. **Local System-One decision model (optional, 0 cloud tokens):** When Ollama
+   is running (`pplx-decider-flash:4b` default), use `decide --goal "..." [--act]`,
+   `triage-net --goal "..."` (ranks raw buffered requests without hiding any),
+   and `check "<yes/no question>"` for fast single-forward-pass GPU decisions.
 
 ## When to Turn the Visual Cursor Overlay ON vs OFF
 
 * **Turn ON (`chrome-cdp-live -t <tab> watch --overlay`):** For **interactive
   browsing**—clicking, typing, navigating, filling forms, or visually
   guiding/highlighting elements—so the user can watch the virtual cursor ripple
-  & status pill and pause anytime (double-`Esc`, `Stop`, or moving the mouse
-  while acting).
+  & status pill and pause anytime (double-`Esc` or `Stop` button; physical mouse
+  movement does **not** pause).
 * **Keep OFF (`watch` without `--overlay`, or `overlay clear --destroy`):**
   For **read-only lookups** (`tabs`, `text`, `eval`), when
   **reverse-engineering DOM-sensitive or strict anti-bot sites** where injecting
@@ -150,6 +153,7 @@ Working etiquette:
 | Capture | `screenshot [path] [--full] [--selector css]`, `pdf <path>` |
 | State & emulation | `cookies [get\|set\|delete\|clear]`, `storage [local\|session] ...`, `emulate ...` |
 | Raw CDP / batch | `cdp <Method> '<json>' [--browser]`, `batch [file]` |
+| Local decision model (Ollama) | `decide --goal "<g>" [--act] [--diff]`, `triage-net --goal "<g>"`, `check "<q>"` |
 
 ## Detailed Examples
 

@@ -93,12 +93,33 @@ chrome-cdp-live -t 0 overlay clear --destroy
 ```
 
 When `--overlay` is active on a watched tab:
-* Double-tapping `Escape` (within 600 ms), clicking **Stop** on the status pill,
-  or moving the physical mouse while state is `acting` immediately flags the tab
-  as preempted.
+* Double-tapping `Escape` (within 600 ms) or clicking **Stop** on the status
+  pill immediately flags the tab as preempted (physical mouse movement does not
+  pause since CDP clicks do not hijack the OS cursor).
 * `chrome-cdp-live batch` checks preemption before each step and halts cleanly with
   `{ "stopped": true, "reason": "...", "results": [...] }`.
 * Clear the pause flag with `chrome-cdp-live -t 0 resume`.
+
+## Local Decision Model (`decide`, `triage-net`, `check`)
+
+Uses Ollama's single-forward-pass `POST /v1/systemone` endpoint (no prose
+generation, 0 cloud tokens). Default model: `pplx-decider-flash:4b` (fits in
+4 GB VRAM on RTX 3050 Ti with Q4_K_M quantization).
+
+Env vars:
+* `OLLAMA_HOST` (default `http://127.0.0.1:11434`)
+* `CHROME_CDP_DECIDE_MODEL` (default `pplx-decider-flash:4b`)
+
+```bash
+# Pick (and optionally click) the best @ref for a goal
+chrome-cdp-live -t 0 decide --goal "open account settings" --act --diff
+
+# Rank ALL buffered raw network requests locally by relevance (nothing hidden)
+chrome-cdp-live -t 0 triage-net --goal "find auth token or login API" --top 10
+
+# Fast yes/no check on page text
+chrome-cdp-live -t 0 check "Is a login form visible on this page?"
+```
 
 ## Batch Mode (`batch`)
 
