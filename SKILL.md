@@ -19,7 +19,7 @@ DevTools Protocol over Node's built-in `WebSocket`.
 ## Persistent Event-Driven Daemon (`chrome-cdp-daemon`)
 
 `chrome-cdp-daemon.mjs` keeps a single persistent WebSocket open to Chrome over
-`~/.local/state/chrome-cdp-live/daemon.sock` (override via `CHROME_CDP_SOCKET`).
+`~/.local/state/chrome-cdp/daemon.sock` (override via `CHROME_CDP_SOCKET`).
 When a tab is watched (started automatically on `snapshot` or `--diff`, or
 explicitly via `watch`), it buffers **full raw HTTP wire headers (including
 `Cookie` and `Set-Cookie` via CDP `*ExtraInfo`), `postData`, redirect hops,
@@ -36,7 +36,7 @@ RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
   (or via `--remote-debugging-port`). `chrome-cdp` reads
   `~/.config/google-chrome/DevToolsActivePort` dynamically; do not hardcode port `9222`.
 * **Sandbox note:** In sandboxed terminals, `127.0.0.1`,
-  `~/.local/state/chrome-cdp-live/daemon.sock`, and
+  `~/.local/state/chrome-cdp/daemon.sock`, and
   `~/.config/google-chrome/DevToolsActivePort` may be blocked. Run `chrome-cdp`
   commands with `BypassSandbox: true`.
 * Before the first connection after Chrome starts, tell the user in one line:
@@ -114,11 +114,21 @@ Working etiquette:
    `key`, `select`, or `nav` to get only `+ / ~ / -` changed elements and new
    errors in one call (auto falls back to full snapshot on URL change or `>50%`
    DOM churn).
-5. **Opt-in overlay:** Only run `watch --overlay` or `overlay ...` when you
-   actually want the on-screen status pill, cursor ripple, or highlight boxes.
-6. **Batch multi-step flows:** Use `chrome-cdp batch` to chain steps (halts
+5. **Batch multi-step flows:** Use `chrome-cdp batch` to chain steps (halts
    automatically if the user triggers preemption via double-`Esc`, `Stop`, or
    moving the mouse while acting).
+
+## When to Turn the Visual Cursor Overlay ON vs OFF
+
+* **Turn ON (`chrome-cdp -t <tab> watch --overlay`):** For **interactive
+  browsing**—clicking, typing, navigating, filling forms, or visually
+  guiding/highlighting elements—so the user can watch the virtual cursor ripple
+  & status pill and pause anytime (double-`Esc`, `Stop`, or moving the mouse
+  while acting).
+* **Keep OFF (`watch` without `--overlay`, or `overlay clear --destroy`):**
+  For **read-only lookups** (`tabs`, `text`, `eval`), when
+  **reverse-engineering DOM-sensitive or strict anti-bot sites** where injecting
+  a Shadow-DOM node might be noticed, or whenever the user asks to hide it.
 
 ## Command Cheatsheet
 

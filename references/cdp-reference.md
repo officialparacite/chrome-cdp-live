@@ -6,7 +6,7 @@ diffs, opt-in overlays, preemption, batching, and raw CDP commands.
 
 ## Environment Overrides
 
-* `CHROME_CDP_SOCKET` — Unix socket path (default `~/.local/state/chrome-cdp-live/daemon.sock`).
+* `CHROME_CDP_SOCKET` — Unix socket path (default `~/.local/state/chrome-cdp/daemon.sock`).
 * `CHROME_CDP_DIRECT` — set to `1` to bypass the persistent daemon and connect directly.
 * `CHROME_CDP_URL` — direct WebSocket endpoint override.
 * `CHROME_CDP_PORT` — legacy HTTP discovery port (`http://127.0.0.1:<port>/json/version`).

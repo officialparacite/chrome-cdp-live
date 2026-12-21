@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { OVERLAY_BOOTSTRAP_SCRIPT } from './chrome-cdp-overlay.mjs';
 
-const SOCK_PATH = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp-live/daemon.sock');
+const SOCK_PATH = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp/daemon.sock');
 const DEFAULT_CONNECT_TIMEOUT = 30000;
 const MAX_CONSOLE_BUF = 200;
 const MAX_NETWORK_BUF = 200;

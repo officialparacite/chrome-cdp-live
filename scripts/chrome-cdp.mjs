@@ -20,7 +20,7 @@ import {
 
 const DEFAULT_TIMEOUT = 15000;
 const CONNECT_TIMEOUT = 30000;
-const DAEMON_SOCK = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp-live/daemon.sock');
+const DAEMON_SOCK = process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp/daemon.sock');
 
 const VALUE_FLAGS = new Set([
   'tab', 'timeout', 'max', 'selector', 'text', 'xy', 'button',
@@ -1255,7 +1255,7 @@ Commands:
   batch [file]                       Run JSON array of commands (stops on preemption)
 
 Env:
-  CHROME_CDP_SOCKET      Unix socket path (default ~/.local/state/chrome-cdp-live/daemon.sock)
+  CHROME_CDP_SOCKET      Unix socket path (default ~/.local/state/chrome-cdp/daemon.sock)
   CHROME_CDP_DIRECT      Set to 1 to bypass the persistent daemon
   CHROME_CDP_URL         Direct ws:// URL override
   CHROME_CDP_PORT        Use http://127.0.0.1:<port>/json/version
