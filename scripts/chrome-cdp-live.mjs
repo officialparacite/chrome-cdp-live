@@ -225,10 +225,10 @@ function shQuote(str) {
 }
 
 function formatCurl(req) {
-  const parts = [`curl -X ${shQuote(req.method || 'GET')} ${shQuote(req.url)}`];
+  const parts = [`curl --compressed -X ${shQuote(req.method || 'GET')} ${shQuote(req.url)}`];
   for (const [k, v] of Object.entries(req.requestHeaders || {})) {
     const lk = k.toLowerCase();
-    if (lk.startsWith(':') || lk === 'content-length') continue;
+    if (lk.startsWith(':') || lk === 'content-length' || lk === 'accept-encoding') continue;
     const valStr = String(v ?? '');
     if (valStr.includes('\n')) {
       for (const part of valStr.split(/\r?\n/)) {
