@@ -502,7 +502,10 @@ function handleWatcherEvent(watcher, method, params) {
 }
 
 async function installOverlayOnWatcher(watcher) {
-  await daemonSend('Page.addScriptToEvaluateOnNewDocument', { source: OVERLAY_BOOTSTRAP_SCRIPT }, watcher.sessionId);
+  if (!watcher.overlayScriptId) {
+    const res = await daemonSend('Page.addScriptToEvaluateOnNewDocument', { source: OVERLAY_BOOTSTRAP_SCRIPT }, watcher.sessionId);
+    watcher.overlayScriptId = res?.identifier || null;
+  }
   await daemonSend('Runtime.evaluate', { expression: OVERLAY_BOOTSTRAP_SCRIPT, returnByValue: true }, watcher.sessionId);
   await daemonSend('Runtime.evaluate', { expression: `window.__cdpOverlay && window.__cdpOverlay.setStatus('Watching', 'watching')`, returnByValue: true }, watcher.sessionId);
   watcher.overlayEnabled = true;
@@ -530,6 +533,7 @@ async function startWatch(targetId, { overlay = false } = {}) {
     sessionId,
     startedAt: Date.now(),
     overlayEnabled: false,
+    overlayScriptId: null,
     nextReqSeq: 1,
     consoleBuf: [],
     networkMap: new Map(),
@@ -574,8 +578,12 @@ async function stopWatch(targetId) {
   const watcher = watchedTabs.get(targetId);
   if (!watcher) return { ok: true, targetId, wasWatching: false };
   const sid = watcher.sessionId;
+  const overlayScriptId = watcher.overlayScriptId;
   teardownWatcher(targetId, 'unwatched');
   if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+    if (overlayScriptId) {
+      try { await daemonSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: overlayScriptId }, sid, 3000); } catch {}
+    }
     try { await daemonSend('Target.detachFromTarget', { sessionId: sid }, undefined, 5000); } catch {}
   }
   return { ok: true, targetId, wasWatching: true };

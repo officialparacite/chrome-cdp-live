@@ -14,7 +14,6 @@ import {
   overlayClear,
   overlayCursor,
   overlayHighlight,
-  overlayMarkAgentInput,
   overlayStatus,
 } from './chrome-cdp-live-overlay.mjs';
 import {
@@ -426,6 +425,7 @@ class CDPClient {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       try { this.ws.close(); } catch {}
     }
+    this.ws = null;
   }
 }
 
@@ -666,7 +666,10 @@ class DaemonCDPClient {
 
   close() {
     if (this.socket && !this.socket.destroyed) {
-      try { this.socket.end(); } catch {}
+      try {
+        this.socket.end();
+        this.socket.unref?.();
+      } catch {}
     }
   }
 }
@@ -872,10 +875,18 @@ async function dispatchKey(client, sessionId, combo) {
   await client.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, sessionId);
 }
 
-async function waitForLoad(client, sessionId, timeoutMs) {
+async function waitForLoad(client, sessionId, timeoutMs, { ignoreBlank = false } = {}) {
   const check = async () => {
-    const res = await evalInSession(client, sessionId, 'document.readyState', { awaitPromise: false, returnByValue: true });
-    return res.value === 'complete';
+    const res = await evalInSession(
+      client,
+      sessionId,
+      '({ href: location.href, rs: document.readyState })',
+      { awaitPromise: false, returnByValue: true }
+    );
+    const val = res.value;
+    if (!val) return false;
+    if (ignoreBlank && val.href === 'about:blank') return false;
+    return val.rs === 'interactive' || val.rs === 'complete';
   };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -885,6 +896,56 @@ async function waitForLoad(client, sessionId, timeoutMs) {
     await sleep(100);
   }
   return false;
+}
+
+async function waitForNavigationEvent(client, sessionId, timeoutMs, { ignoreBlank = false, mainFrameId = '', enablePoll = true } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let polling = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      offDom();
+      offLoad();
+      offStop();
+      resolve(ok);
+    };
+    const checkReady = async () => {
+      if (settled || polling) return;
+      polling = true;
+      try {
+        const res = await evalInSession(
+          client,
+          sessionId,
+          '({ href: location.href, rs: document.readyState })',
+          { awaitPromise: false, returnByValue: true }
+        );
+        const val = res.value;
+        if (val && (!ignoreBlank || val.href !== 'about:blank') && (val.rs === 'interactive' || val.rs === 'complete')) {
+          finish(true);
+        }
+      } catch {
+        // Navigation may swap execution contexts mid-poll; ignore and retry.
+      } finally {
+        polling = false;
+      }
+    };
+    const offDom = client.on('Page.domContentEventFired', (_params, sid) => {
+      if (sid === sessionId) finish(true);
+    });
+    const offLoad = client.on('Page.loadEventFired', (_params, sid) => {
+      if (sid === sessionId) finish(true);
+    });
+    const offStop = client.on('Page.frameStoppedLoading', (params, sid) => {
+      if (sid !== sessionId) return;
+      if (mainFrameId && params?.frameId && params.frameId !== mainFrameId) return;
+      checkReady();
+    });
+    const poll = enablePoll ? setInterval(checkReady, 100) : null;
+    const timer = setTimeout(() => finish(false), timeoutMs);
+  });
 }
 
 // --- Snapshot & Diff Helpers ---
@@ -1188,12 +1249,6 @@ async function appendDiffReceipt(client, targetId, sessionId, baseText, flags, b
     };
   }
   return { text: sections.join('\n') };
-}
-
-async function maybeMarkOverlayBeforeMouse(client, sessionId, x, y) {
-  try {
-    await overlayMarkAgentInput(client, sessionId, x, y, 2000);
-  } catch {}
 }
 
 async function maybeShowOverlayCursor(client, sessionId, x, y, pulse) {
@@ -1533,7 +1588,6 @@ async function runCommand(ctx, cmd, args, flags) {
       if (flags.act && decision.ref !== 'none') {
         const beforeTs = Date.now();
         const pt = await resolveElementCenter(client, sessionId, decision.ref, '', undefined);
-        await maybeMarkOverlayBeforeMouse(client, sessionId, pt.x, pt.y);
         await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId, timeoutMs);
         await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
         await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
@@ -1630,7 +1684,7 @@ async function runCommand(ctx, cmd, args, flags) {
       if (flags.wait) {
         const sessionId = await client.attach(targetId);
         await client.send('Page.enable', {}, sessionId, timeoutMs);
-        await waitForLoad(client, sessionId, timeoutMs);
+        await waitForLoad(client, sessionId, timeoutMs, { ignoreBlank: url !== 'about:blank' });
       }
       if (flags.json) return { output: { targetId, url } };
       return { text: `${targetId}\n${url}` };
@@ -1657,16 +1711,22 @@ async function runCommand(ctx, cmd, args, flags) {
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
       await client.send('Page.enable', {}, sessionId, timeoutMs);
-      let resolveLoad;
-      const loadPromise = new Promise((resolve) => { resolveLoad = resolve; });
-      const off = client.on('Page.loadEventFired', (_params, sid) => {
-        if (sid === sessionId) resolveLoad(true);
+      let navEventSeen = false;
+      const offDom = client.on('Page.domContentEventFired', (_params, sid) => {
+        if (sid === sessionId) navEventSeen = true;
+      });
+      const offLoad = client.on('Page.loadEventFired', (_params, sid) => {
+        if (sid === sessionId) navEventSeen = true;
       });
       try {
         const res = await client.send('Page.navigate', { url }, sessionId, timeoutMs);
         if (res.errorText) throw new Error(`Navigation failed: ${res.errorText}`);
-        if (!flags['no-wait'] && res.loaderId) {
-          await Promise.race([loadPromise, sleep(timeoutMs)]);
+        const mainFrameId = res.frameId || '';
+        if (!flags['no-wait'] && res.loaderId && !navEventSeen) {
+          await waitForNavigationEvent(client, sessionId, timeoutMs, {
+            ignoreBlank: url !== 'about:blank',
+            mainFrameId,
+          });
         }
         const info = await evalInSession(client, sessionId, '({ title: document.title, url: location.href })');
         const baseText = `${info.value.title || '(untitled)'} | ${info.value.url}`;
@@ -1674,7 +1734,8 @@ async function runCommand(ctx, cmd, args, flags) {
         if (flags.json) return { output: info.value };
         return { text: baseText };
       } finally {
-        off();
+        offDom();
+        offLoad();
       }
     }
 
@@ -1695,19 +1756,25 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'reload': {
       const { sessionId } = await needSession();
       await client.send('Page.enable', {}, sessionId, timeoutMs);
-      let resolveLoad;
-      const loadPromise = new Promise((resolve) => { resolveLoad = resolve; });
-      const off = client.on('Page.loadEventFired', (_params, sid) => {
-        if (sid === sessionId) resolveLoad(true);
+      let navEventSeen = false;
+      const offDom = client.on('Page.domContentEventFired', (_params, sid) => {
+        if (sid === sessionId) navEventSeen = true;
+      });
+      const offLoad = client.on('Page.loadEventFired', (_params, sid) => {
+        if (sid === sessionId) navEventSeen = true;
       });
       try {
         await client.send('Page.reload', { ignoreCache: Boolean(flags['ignore-cache']) }, sessionId, timeoutMs);
-        if (!flags['no-wait']) {
-          await Promise.race([loadPromise, sleep(timeoutMs)]);
+        if (!flags['no-wait'] && !navEventSeen) {
+          await waitForNavigationEvent(client, sessionId, timeoutMs, {
+            ignoreBlank: false,
+            enablePoll: false,
+          });
         }
         return { text: 'Reloaded.' };
       } finally {
-        off();
+        offDom();
+        offLoad();
       }
     }
 
@@ -1975,7 +2042,6 @@ async function runCommand(ctx, cmd, args, flags) {
       const { targetId, sessionId } = await needSession();
       const pt = await resolveElementCenter(client, sessionId, target, flags.text, flags.xy);
       const clickCount = flags.double ? 2 : 1;
-      await maybeMarkOverlayBeforeMouse(client, sessionId, pt.x, pt.y);
       await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId, timeoutMs);
       for (let i = 1; i <= clickCount; i++) {
         await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button, clickCount: i }, sessionId, timeoutMs);
@@ -1994,7 +2060,6 @@ async function runCommand(ctx, cmd, args, flags) {
       }
       const { sessionId } = await needSession();
       const pt = await resolveElementCenter(client, sessionId, target, flags.text, flags.xy);
-      await maybeMarkOverlayBeforeMouse(client, sessionId, pt.x, pt.y);
       await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId, timeoutMs);
       await maybeShowOverlayCursor(client, sessionId, pt.x, pt.y, false);
       return { text: `Hovered ${pt.desc}` };
@@ -2009,7 +2074,6 @@ async function runCommand(ctx, cmd, args, flags) {
       const beforeTs = Date.now();
       const { targetId, sessionId } = await needSession();
       const pt = await resolveElementCenter(client, sessionId, target, flags.text, undefined);
-      await maybeMarkOverlayBeforeMouse(client, sessionId, pt.x, pt.y);
       await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId, timeoutMs);
       await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
       await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
