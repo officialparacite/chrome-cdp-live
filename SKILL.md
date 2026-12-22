@@ -23,10 +23,13 @@ A user systemd service (`chrome-cdp-live-daemon.service`) runs
 keeps a single persistent WebSocket open to Chrome over
 `~/.local/state/chrome-cdp-live/daemon.sock` (override via `CHROME_CDP_LIVE_SOCKET`).
 When a tab is watched (started automatically on `snapshot` or `--diff`, or
-explicitly via `watch`), it buffers **full raw HTTP wire headers (including
-`Cookie` and `Set-Cookie` via CDP `*ExtraInfo`), `postData`, redirect hops,
-WebSocket frames, console logs, JS exceptions, and navigation events** in local
-RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
+explicitly via `watch`), it buffers up to **1,000 raw requests** with **full
+wire headers (including `Cookie` and `Set-Cookie` via CDP `*ExtraInfo`),
+`postData`, JS `initiator` call stacks, redirect hops, eagerly cached
+`XHR`/`Fetch`/`Document` response bodies (LRU, survives navigation), WebSocket
+frames, console logs, JS exceptions, and navigation events** in local RAM at
+**0 token cost**, and caches the last snapshot for minimal DOM diffs. Pass
+`watch --frames` to also attach to cross-origin iframes and Web/Service Workers.
 
 - Check daemon state: `chrome-cdp-live daemon status` (shows active `watchers`)
 - Reset upstream WebSocket (for example after restarting Chrome): `chrome-cdp-live daemon reconnect`
@@ -104,26 +107,32 @@ Working etiquette:
 
 ## API Reverse-Engineering & Token-Efficiency Rules
 
-1. **Nothing is hidden by default:** `events` buffers and returns every raw
-   request (including redirects and `Set-Cookie` hops) unless you explicitly
-   pass `--filter`, `--status`, or `--type`.
-2. **Compact index first, raw dump on demand:** Run `events network` to see
-   `[#seq]` lines with tags like `[req:Cookie,Auth,body | res:Set-Cookie]`, then
-   run **`chrome-cdp-live -t <tab> req <seq>`** for the full raw request/response
-   (real `HttpOnly` `Cookie`, `Authorization`, `postData`, `Set-Cookie`, and
-   response body—even after the click already finished). Add `--curl` to export
-   a ready-to-run `curl` command.
-3. **WebSocket APIs:** Inspect raw frames with `events ws` or `tail ws`.
-4. **Auto-watch & diffs:** `snapshot` and `--diff` start watching automatically
+1. **Nothing is hidden by default:** `events` buffers up to **1,000 raw
+   requests** (including redirects and `Set-Cookie` hops) and returns every
+   match unless you explicitly pass `--filter`, `--status`, `--type`, or
+   `--limit <n>`.
+2. **Compact index first, raw dump on demand:** Run `events network` (or
+   `events network --limit 50` on noisy SPAs) to see `[#seq]` lines with tags
+   like `[req:Cookie,Auth,body | res:Set-Cookie]` (and `[iframe]` /
+   `[service_worker]` when `watch --frames` is enabled). Then run
+   **`chrome-cdp-live -t <tab> req <seq>`** for the full raw request/response
+   (real `HttpOnly` `Cookie`, `Authorization`, JS `initiator` stack trace,
+   `postData`, `Set-Cookie`, and eagerly cached response body that survives
+   redirects/navigation). Add `--curl` to export a ready-to-run `curl` command.
+3. **Cross-origin iframes & Workers (opt-in):** Run `watch --frames` on OAuth,
+   payment, or Service Worker-heavy apps to capture child-target requests and
+   responses (safe when iframes close; off by default to avoid ad-frame noise).
+4. **WebSocket APIs:** Inspect raw frames with `events ws` or `tail ws`.
+5. **Auto-watch & diffs:** `snapshot` and `--diff` start watching automatically
    (without mounting the overlay). Append **`--diff`** to `click`, `type`,
    `key`, `select`, or `nav` to get only `+ / ~ / -` changed elements and new
    errors in one call (auto falls back to full snapshot on URL change or `>50%`
    DOM churn).
-5. **Batch multi-step flows into 1–2 turns:** Use `chrome-cdp-live batch` (halts
+6. **Batch multi-step flows into 1–2 turns:** Use `chrome-cdp-live batch` (halts
    automatically if the user clicks `Stop` or double-taps `Esc`) or chain
    `open`/`nav` + `wait` + `eval`/`snapshot` in a single shell command instead
    of issuing one browser command per LLM turn.
-6. **Local System-One decision model (optional, 0 cloud tokens):** When Ollama
+7. **Local System-One decision model (optional, 0 cloud tokens):** When Ollama
    is running (`tev1:0.8b` default, 100% GPU), use `decide --goal "..." [--act]`,
    `triage-net --goal "..."` (ranks raw buffered requests without hiding any),
    and `check "<yes/no question>"` for fast single-forward-pass GPU decisions.
@@ -144,8 +153,8 @@ Working etiquette:
 
 | Task | Command |
 | :--- | :--- |
-| Watch / unwatch / list | `watch [--overlay]`, `unwatch`, `watchers` |
-| Instant raw events (0ms) | `events [console\|network\|nav\|ws\|all] [--since ms] [--filter s] [--status p] [--type csv] [--full] [--clear]` |
+| Watch / unwatch / list | `watch [--overlay] [--frames]`, `unwatch`, `watchers` |
+| Instant raw events (0ms) | `events [console\|network\|nav\|ws\|all] [--since ms] [--filter s] [--status p] [--type csv] [--limit n] [--full] [--clear]` |
 | Full raw HTTP exchange | `req <seq\|id> [--no-body] [--curl] [--max N] [--json]` |
 | Live event stream | `tail [console\|network\|nav\|ws\|all] [--duration ms] [--filter s]` |
 | Event-driven waits | `wait --network-idle [ms]`, `wait --response <s> [--status p]`, `wait --url <s>`, `wait --console <s>` |

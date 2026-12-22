@@ -14,11 +14,15 @@ import { OVERLAY_BOOTSTRAP_SCRIPT } from './chrome-cdp-live-overlay.mjs';
 const SOCK_PATH = process.env.CHROME_CDP_LIVE_SOCKET || process.env.CHROME_CDP_SOCKET || path.join(os.homedir(), '.local/state/chrome-cdp-live/daemon.sock');
 const DEFAULT_CONNECT_TIMEOUT = 30000;
 const MAX_CONSOLE_BUF = 200;
-const MAX_NETWORK_BUF = 200;
+const MAX_NETWORK_BUF = 1000;
 const MAX_NAV_BUF = 50;
 const MAX_WS_BUF = 200;
 const MAX_WS_PAYLOAD = 65536;
-const MAX_ORPHAN_EXTRA = 100;
+const MAX_ORPHAN_EXTRA = 250;
+const MAX_BODY_CACHE_ENTRY_BYTES = 1024 * 1024;
+const MAX_BODY_CACHE_TOTAL_BYTES = 25 * 1024 * 1024;
+const EAGER_BODY_TYPES = new Set(['xhr', 'fetch', 'document', 'other', 'eventsource']);
+const ATTACHABLE_CHILD_TYPES = new Set(['iframe', 'worker', 'shared_worker', 'service_worker']);
 const INFLIGHT_STALE_MS = 30000;
 
 let upstreamWs = null;
@@ -126,6 +130,76 @@ function hasHeaderCI(headers, nameLower) {
   return false;
 }
 
+function reqKey(sessionId, requestId) {
+  return `${sessionId || ''}:${requestId}`;
+}
+
+function summarizeInitiator(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = { type: raw.type || 'other' };
+  if (raw.url) out.url = raw.url;
+  if (raw.lineNumber !== undefined) out.line = raw.lineNumber;
+  if (raw.columnNumber !== undefined) out.col = raw.columnNumber;
+  if (raw.stack) {
+    const frames = [];
+    let st = raw.stack;
+    while (st && frames.length < 8) {
+      for (const f of st.callFrames || []) {
+        frames.push({
+          fn: f.functionName || '(anonymous)',
+          url: f.url || '',
+          line: f.lineNumber,
+          col: f.columnNumber,
+        });
+        if (frames.length >= 8) break;
+      }
+      st = st.parent;
+    }
+    if (frames.length) out.stack = frames;
+  }
+  return out;
+}
+
+function cacheResponseBody(watcher, rec, body, base64Encoded) {
+  if (typeof body !== 'string') return false;
+  const byteLen = Buffer.byteLength(body, 'utf8');
+  if (byteLen > MAX_BODY_CACHE_ENTRY_BYTES) return false;
+  const prev = watcher.bodyCache.get(rec.seq);
+  if (prev) {
+    watcher.bodyCacheBytes = Math.max(0, watcher.bodyCacheBytes - prev.byteLen);
+    watcher.bodyCache.delete(rec.seq);
+  }
+  while (watcher.bodyCacheBytes + byteLen > MAX_BODY_CACHE_TOTAL_BYTES && watcher.bodyCache.size > 0) {
+    const oldestKey = watcher.bodyCache.keys().next().value;
+    const oldestVal = watcher.bodyCache.get(oldestKey);
+    watcher.bodyCache.delete(oldestKey);
+    if (oldestVal) {
+      watcher.bodyCacheBytes = Math.max(0, watcher.bodyCacheBytes - oldestVal.byteLen);
+    }
+    const oldRec = watcher.networkBuf.find((r) => r.seq === oldestKey);
+    if (oldRec) oldRec.bodyCached = false;
+  }
+  watcher.bodyCache.set(rec.seq, { body, base64Encoded: Boolean(base64Encoded), byteLen });
+  watcher.bodyCacheBytes += byteLen;
+  rec.bodyCached = true;
+  return true;
+}
+
+function pushNetworkRec(watcher, rec) {
+  watcher.networkBuf.push(rec);
+  if (watcher.networkBuf.length > MAX_NETWORK_BUF) {
+    const evicted = watcher.networkBuf.splice(0, watcher.networkBuf.length - MAX_NETWORK_BUF);
+    for (const oldRec of evicted) {
+      const cached = watcher.bodyCache.get(oldRec.seq);
+      if (cached) {
+        watcher.bodyCacheBytes = Math.max(0, watcher.bodyCacheBytes - cached.byteLen);
+        watcher.bodyCache.delete(oldRec.seq);
+      }
+      oldRec.bodyCached = false;
+    }
+  }
+}
+
 function summarizeNetworkRec(rec, includeFull = false) {
   const reqHeaders = mergeHeaders(rec.requestHeaders, rec.extraRequestHeaders);
   const resHeaders = mergeHeaders(rec.responseHeaders, rec.extraResponseHeaders);
@@ -137,6 +211,7 @@ function summarizeNetworkRec(rec, includeFull = false) {
     method: rec.method,
     url: rec.url,
     resourceType: rec.resourceType || '',
+    targetType: rec.targetType || 'page',
     status: rec.status,
     mime: rec.mime,
     size: rec.size,
@@ -146,6 +221,7 @@ function summarizeNetworkRec(rec, includeFull = false) {
     hasAuth: hasHeaderCI(reqHeaders, 'authorization'),
     hasPostData: Boolean(rec.postData || rec.hasPostData),
     hasSetCookie: hasHeaderCI(resHeaders, 'set-cookie'),
+    bodyCached: Boolean(rec.bodyCached),
   };
   if (includeFull) {
     base.requestHeaders = reqHeaders;
@@ -153,6 +229,8 @@ function summarizeNetworkRec(rec, includeFull = false) {
     base.responseHeaders = resHeaders;
     base.associatedCookies = rec.associatedCookies || [];
     base.blockedCookies = rec.blockedCookies || [];
+    base.initiator = rec.initiator || null;
+    base.targetUrl = rec.targetUrl || '';
   }
   return base;
 }
@@ -186,11 +264,30 @@ function rejectAllPending(message) {
   pending.clear();
 }
 
+function detachChildSession(watcher, childSid) {
+  watcher.childSessions.delete(childSid);
+  if (watcherSessions.get(childSid) === watcher) {
+    watcherSessions.delete(childSid);
+  }
+  const prefix = `${childSid}:`;
+  for (const key of watcher.inflight.keys()) {
+    if (key.startsWith(prefix)) watcher.inflight.delete(key);
+  }
+}
+
 function teardownWatcher(targetId, reason = 'detached') {
   const watcher = watchedTabs.get(targetId);
   if (!watcher) return false;
   watchedTabs.delete(targetId);
   watcherSessions.delete(watcher.sessionId);
+  for (const childSid of watcher.childSessions.keys()) {
+    if (watcherSessions.get(childSid) === watcher) {
+      watcherSessions.delete(childSid);
+    }
+  }
+  watcher.childSessions.clear();
+  watcher.bodyCache.clear();
+  watcher.bodyCacheBytes = 0;
   broadcast(watcher, { __event: reason, targetId, ts: Date.now() });
   watcher.subscribers.clear();
   return true;
@@ -235,9 +332,42 @@ function daemonSend(method, params = {}, sessionId = undefined, timeoutMs = 1500
   });
 }
 
-function handleWatcherEvent(watcher, method, params) {
+function handleWatcherEvent(watcher, method, params, sourceSessionId) {
   const now = Date.now();
+  const sid = sourceSessionId || watcher.sessionId;
+  const childInfo = sid !== watcher.sessionId ? watcher.childSessions.get(sid) : null;
   switch (method) {
+    case 'Target.attachedToTarget': {
+      if (!watcher.framesEnabled) break;
+      const childSid = params.sessionId;
+      const info = params.targetInfo || {};
+      if (childSid && ATTACHABLE_CHILD_TYPES.has(info.type)) {
+        watcher.childSessions.set(childSid, {
+          sessionId: childSid,
+          targetId: info.targetId || '',
+          type: info.type,
+          url: info.url || '',
+        });
+        watcherSessions.set(childSid, watcher);
+        daemonSend('Network.enable', {}, childSid, 5000).catch(() => {});
+        daemonSend('Runtime.enable', {}, childSid, 5000).catch(() => {});
+        if (info.type === 'iframe') {
+          daemonSend('Target.setAutoAttach', {
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true,
+          }, childSid, 5000).catch(() => {});
+        }
+      }
+      break;
+    }
+    case 'Target.detachedFromTarget': {
+      const childSid = params.sessionId;
+      if (childSid && childSid !== watcher.sessionId) {
+        detachChildSession(watcher, childSid);
+      }
+      break;
+    }
     case 'Runtime.consoleAPICalled': {
       const entry = {
         ts: now,
@@ -270,9 +400,10 @@ function handleWatcherEvent(watcher, method, params) {
     }
     case 'Network.requestWillBeSent': {
       const reqId = params.requestId;
+      const key = reqKey(sid, reqId);
       // Preserve redirect hops as distinct records so redirect Set-Cookie stays intact.
       if (params.redirectResponse) {
-        const prev = watcher.networkMap.get(reqId);
+        const prev = watcher.networkMap.get(key);
         if (prev) {
           if (prev.status === null && params.redirectResponse.status !== undefined) {
             prev.status = params.redirectResponse.status;
@@ -291,9 +422,13 @@ function handleWatcherEvent(watcher, method, params) {
         seq: watcher.nextReqSeq++,
         ts: now,
         id: reqId,
+        sessionId: sid,
+        targetType: childInfo ? childInfo.type : 'page',
+        targetUrl: childInfo ? childInfo.url : '',
         method: params.request?.method || 'GET',
         url: params.request?.url || '',
         resourceType: params.type || '',
+        initiator: summarizeInitiator(params.initiator),
         redirectedFrom: params.redirectResponse ? (params.redirectResponse.url || null) : null,
         requestHeaders: params.request?.headers || {},
         extraRequestHeaders: {},
@@ -307,38 +442,50 @@ function handleWatcherEvent(watcher, method, params) {
         responseHeaders: {},
         extraResponseHeaders: {},
         blockedCookies: [],
+        bodyCached: false,
         doneTs: null,
       };
       // Apply any ExtraInfo events that raced ahead of requestWillBeSent (only on non-redirect initial request).
       if (!params.redirectResponse) {
-        const orphanReq = watcher.orphanExtraReq.get(reqId);
+        const orphanReq = watcher.orphanExtraReq.get(key);
         if (orphanReq) {
           rec.extraRequestHeaders = mergeHeaders(rec.extraRequestHeaders, orphanReq.headers);
           rec.associatedCookies = orphanReq.associatedCookies || [];
-          watcher.orphanExtraReq.delete(reqId);
+          watcher.orphanExtraReq.delete(key);
         }
-        const orphanRes = watcher.orphanExtraRes.get(reqId);
+        const orphanRes = watcher.orphanExtraRes.get(key);
         if (orphanRes) {
           rec.extraResponseHeaders = mergeHeaders(rec.extraResponseHeaders, orphanRes.headers);
           rec.blockedCookies = orphanRes.blockedCookies || [];
           if (rec.status === null && orphanRes.statusCode !== undefined) {
             rec.status = orphanRes.statusCode;
           }
-          watcher.orphanExtraRes.delete(reqId);
+          watcher.orphanExtraRes.delete(key);
         }
       }
-      watcher.networkMap.set(reqId, rec);
-      pushBounded(watcher.networkBuf, rec, MAX_NETWORK_BUF);
+      watcher.networkMap.set(key, rec);
+      pushNetworkRec(watcher, rec);
       // Keep networkMap bounded alongside ring buffer
       if (watcher.networkMap.size > MAX_NETWORK_BUF * 2) {
-        const keep = new Set(watcher.networkBuf.map((r) => r.id));
+        const keep = new Set(watcher.networkBuf.map((r) => reqKey(r.sessionId, r.id)));
         for (const k of watcher.networkMap.keys()) {
           if (!keep.has(k)) watcher.networkMap.delete(k);
         }
       }
       pruneInflight(watcher, now);
       if (!rec.url.startsWith('data:')) {
-        watcher.inflight.set(reqId, now);
+        watcher.inflight.set(key, now);
+      }
+      // Eagerly capture large/omitted POST bodies so they survive navigation.
+      if (rec.hasPostData && !rec.postData) {
+        daemonSend('Network.getRequestPostData', { requestId: reqId }, sid, 3000)
+          .then((res) => {
+            if (watchedTabs.get(watcher.targetId) !== watcher) return;
+            if (res && typeof res.postData === 'string' && Buffer.byteLength(res.postData, 'utf8') <= MAX_BODY_CACHE_ENTRY_BYTES) {
+              rec.postData = res.postData;
+            }
+          })
+          .catch(() => {});
       }
       broadcast(watcher, {
         __event: 'network',
@@ -350,15 +497,15 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.requestWillBeSentExtraInfo': {
-      const reqId = params.requestId;
-      const rec = watcher.networkMap.get(reqId);
+      const key = reqKey(sid, params.requestId);
+      const rec = watcher.networkMap.get(key);
       if (rec) {
         rec.extraRequestHeaders = mergeHeaders(rec.extraRequestHeaders, params.headers || {});
         if (Array.isArray(params.associatedCookies)) {
           rec.associatedCookies = params.associatedCookies;
         }
       } else {
-        setBoundedMap(watcher.orphanExtraReq, reqId, {
+        setBoundedMap(watcher.orphanExtraReq, key, {
           headers: params.headers || {},
           associatedCookies: params.associatedCookies || [],
         }, MAX_ORPHAN_EXTRA);
@@ -366,7 +513,8 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.responseReceived': {
-      const rec = watcher.networkMap.get(params.requestId);
+      const key = reqKey(sid, params.requestId);
+      const rec = watcher.networkMap.get(key);
       if (rec) {
         rec.status = params.response?.status ?? rec.status;
         rec.mime = params.response?.mimeType || rec.mime;
@@ -384,8 +532,8 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.responseReceivedExtraInfo': {
-      const reqId = params.requestId;
-      const rec = watcher.networkMap.get(reqId);
+      const key = reqKey(sid, params.requestId);
+      const rec = watcher.networkMap.get(key);
       if (rec) {
         rec.extraResponseHeaders = mergeHeaders(rec.extraResponseHeaders, params.headers || {});
         if (Array.isArray(params.blockedCookies)) {
@@ -395,7 +543,7 @@ function handleWatcherEvent(watcher, method, params) {
           rec.status = params.statusCode;
         }
       } else {
-        setBoundedMap(watcher.orphanExtraRes, reqId, {
+        setBoundedMap(watcher.orphanExtraRes, key, {
           headers: params.headers || {},
           blockedCookies: params.blockedCookies || [],
           statusCode: params.statusCode,
@@ -404,9 +552,10 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.loadingFinished': {
-      watcher.inflight.delete(params.requestId);
+      const key = reqKey(sid, params.requestId);
+      watcher.inflight.delete(key);
       pruneInflight(watcher, now);
-      const rec = watcher.networkMap.get(params.requestId);
+      const rec = watcher.networkMap.get(key);
       if (rec) {
         rec.size = params.encodedDataLength || 0;
         rec.doneTs = now;
@@ -417,13 +566,29 @@ function handleWatcherEvent(watcher, method, params) {
           entry: summarizeNetworkRec(rec, false),
           inflight: watcher.inflight.size,
         });
+        if (
+          !rec.isRedirectHop &&
+          !rec.error &&
+          EAGER_BODY_TYPES.has(String(rec.resourceType || '').toLowerCase()) &&
+          rec.size <= MAX_BODY_CACHE_ENTRY_BYTES
+        ) {
+          daemonSend('Network.getResponseBody', { requestId: rec.id }, sid, 3000)
+            .then((res) => {
+              if (watchedTabs.get(watcher.targetId) !== watcher) return;
+              if (res && typeof res.body === 'string') {
+                cacheResponseBody(watcher, rec, res.body, res.base64Encoded);
+              }
+            })
+            .catch(() => {});
+        }
       }
       break;
     }
     case 'Network.loadingFailed': {
-      watcher.inflight.delete(params.requestId);
+      const key = reqKey(sid, params.requestId);
+      watcher.inflight.delete(key);
       pruneInflight(watcher, now);
-      const rec = watcher.networkMap.get(params.requestId);
+      const rec = watcher.networkMap.get(key);
       if (rec) {
         rec.error = params.errorText || 'failed';
         rec.doneTs = now;
@@ -438,7 +603,8 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.webSocketCreated': {
-      setBoundedMap(watcher.wsUrls, params.requestId, params.url || '', MAX_WS_BUF);
+      const key = reqKey(sid, params.requestId);
+      setBoundedMap(watcher.wsUrls, key, params.url || '', MAX_WS_BUF);
       const entry = { ts: now, dir: 'open', id: params.requestId, url: params.url || '' };
       pushBounded(watcher.wsBuf, entry, MAX_WS_BUF);
       broadcast(watcher, { __event: 'ws', targetId: watcher.targetId, entry });
@@ -446,6 +612,7 @@ function handleWatcherEvent(watcher, method, params) {
     }
     case 'Network.webSocketFrameSent':
     case 'Network.webSocketFrameReceived': {
+      const key = reqKey(sid, params.requestId);
       const dir = method === 'Network.webSocketFrameSent' ? 'send' : 'recv';
       const rawPayload = params.response?.payloadData ?? '';
       const truncated = rawPayload.length > MAX_WS_PAYLOAD;
@@ -453,7 +620,7 @@ function handleWatcherEvent(watcher, method, params) {
         ts: now,
         dir,
         id: params.requestId,
-        url: watcher.wsUrls.get(params.requestId) || '',
+        url: watcher.wsUrls.get(key) || '',
         opcode: params.response?.opcode,
         payload: truncated ? rawPayload.slice(0, MAX_WS_PAYLOAD) : rawPayload,
         ...(truncated ? { truncated: true, totalLength: rawPayload.length } : {}),
@@ -463,8 +630,9 @@ function handleWatcherEvent(watcher, method, params) {
       break;
     }
     case 'Network.webSocketClosed': {
-      const entry = { ts: now, dir: 'close', id: params.requestId, url: watcher.wsUrls.get(params.requestId) || '' };
-      watcher.wsUrls.delete(params.requestId);
+      const key = reqKey(sid, params.requestId);
+      const entry = { ts: now, dir: 'close', id: params.requestId, url: watcher.wsUrls.get(key) || '' };
+      watcher.wsUrls.delete(key);
       pushBounded(watcher.wsBuf, entry, MAX_WS_BUF);
       broadcast(watcher, { __event: 'ws', targetId: watcher.targetId, entry });
       break;
@@ -511,12 +679,24 @@ async function installOverlayOnWatcher(watcher) {
   watcher.overlayEnabled = true;
 }
 
-async function startWatch(targetId, { overlay = false } = {}) {
+async function enableFramesOnWatcher(watcher) {
+  await daemonSend('Target.setAutoAttach', {
+    autoAttach: true,
+    waitForDebuggerOnStart: false,
+    flatten: true,
+  }, watcher.sessionId);
+  watcher.framesEnabled = true;
+}
+
+async function startWatch(targetId, { overlay = false, frames = false } = {}) {
   await ensureConnected(DEFAULT_CONNECT_TIMEOUT);
   const existing = watchedTabs.get(targetId);
   if (existing) {
     if (overlay) {
       await installOverlayOnWatcher(existing);
+    }
+    if (frames && !existing.framesEnabled) {
+      await enableFramesOnWatcher(existing);
     }
     return {
       ok: true,
@@ -524,6 +704,8 @@ async function startWatch(targetId, { overlay = false } = {}) {
       sessionId: existing.sessionId,
       alreadyWatching: true,
       overlayEnabled: Boolean(existing.overlayEnabled),
+      framesEnabled: Boolean(existing.framesEnabled),
+      childTargets: existing.childSessions.size,
     };
   }
 
@@ -534,6 +716,10 @@ async function startWatch(targetId, { overlay = false } = {}) {
     startedAt: Date.now(),
     overlayEnabled: false,
     overlayScriptId: null,
+    framesEnabled: false,
+    childSessions: new Map(),
+    bodyCache: new Map(),
+    bodyCacheBytes: 0,
     nextReqSeq: 1,
     consoleBuf: [],
     networkMap: new Map(),
@@ -559,6 +745,9 @@ async function startWatch(targetId, { overlay = false } = {}) {
     if (overlay) {
       await installOverlayOnWatcher(watcher);
     }
+    if (frames) {
+      await enableFramesOnWatcher(watcher);
+    }
   } catch (err) {
     teardownWatcher(targetId, 'detached');
     try { await daemonSend('Target.detachFromTarget', { sessionId }); } catch {}
@@ -571,6 +760,8 @@ async function startWatch(targetId, { overlay = false } = {}) {
     sessionId,
     alreadyWatching: false,
     overlayEnabled: watcher.overlayEnabled,
+    framesEnabled: watcher.framesEnabled,
+    childTargets: watcher.childSessions.size,
   };
 }
 
@@ -579,8 +770,22 @@ async function stopWatch(targetId) {
   if (!watcher) return { ok: true, targetId, wasWatching: false };
   const sid = watcher.sessionId;
   const overlayScriptId = watcher.overlayScriptId;
+  const framesEnabled = watcher.framesEnabled;
+  const childSids = [...watcher.childSessions.keys()];
   teardownWatcher(targetId, 'unwatched');
   if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+    if (framesEnabled) {
+      try {
+        await daemonSend('Target.setAutoAttach', {
+          autoAttach: false,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        }, sid, 3000);
+      } catch {}
+    }
+    for (const childSid of childSids) {
+      try { await daemonSend('Target.detachFromTarget', { sessionId: childSid }, undefined, 3000); } catch {}
+    }
     if (overlayScriptId) {
       try { await daemonSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: overlayScriptId }, sid, 3000); } catch {}
     }
@@ -589,18 +794,19 @@ async function stopWatch(targetId) {
   return { ok: true, targetId, wasWatching: true };
 }
 
-function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', status = '', resourceTypes = [], full = false, clear = false } = {}) {
+function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', status = '', resourceTypes = [], full = false, clear = false, limit = 0 } = {}) {
   const since = Number(sinceTs) || 0;
   const filt = filter ? String(filter).toLowerCase() : '';
   const stat = status ? String(status) : '';
   const typeSet = new Set((resourceTypes || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+  const maxItems = Number(limit) > 0 ? Math.floor(Number(limit)) : 0;
 
   const includeConsole = kind === 'all' || kind === 'console';
   const includeNetwork = kind === 'all' || kind === 'network';
   const includeNav = kind === 'all' || kind === 'nav';
   const includeWs = kind === 'all' || kind === 'ws';
 
-  const consoleEvents = includeConsole
+  let consoleEvents = includeConsole
     ? watcher.consoleBuf.filter((e) => {
         if (since && e.ts < since) return false;
         if (filt && !String(e.text).toLowerCase().includes(filt)) return false;
@@ -608,7 +814,7 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
       })
     : [];
 
-  const networkEvents = includeNetwork
+  let networkEvents = includeNetwork
     ? watcher.networkBuf
         .filter((e) => {
           if (since && e.ts < since && (!e.doneTs || e.doneTs < since)) return false;
@@ -619,8 +825,9 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
         })
         .map((e) => summarizeNetworkRec(e, Boolean(full)))
     : [];
+  const totalNetwork = networkEvents.length;
 
-  const navEvents = includeNav
+  let navEvents = includeNav
     ? watcher.navBuf.filter((e) => {
         if (since && e.ts < since) return false;
         if (filt && !String(e.url).toLowerCase().includes(filt)) return false;
@@ -628,13 +835,20 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
       })
     : [];
 
-  const wsEvents = includeWs
+  let wsEvents = includeWs
     ? watcher.wsBuf.filter((e) => {
         if (since && e.ts < since) return false;
         if (filt && !String(e.url).toLowerCase().includes(filt) && !String(e.payload || '').toLowerCase().includes(filt)) return false;
         return true;
       })
     : [];
+
+  if (maxItems > 0) {
+    consoleEvents = consoleEvents.slice(-maxItems);
+    networkEvents = networkEvents.slice(-maxItems);
+    navEvents = navEvents.slice(-maxItems);
+    wsEvents = wsEvents.slice(-maxItems);
+  }
 
   pruneInflight(watcher);
   const inflight = watcher.inflight.size;
@@ -646,6 +860,8 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
       watcher.networkMap.clear();
       watcher.orphanExtraReq.clear();
       watcher.orphanExtraRes.clear();
+      watcher.bodyCache.clear();
+      watcher.bodyCacheBytes = 0;
     }
     if (includeNav) watcher.navBuf.length = 0;
     if (includeWs) watcher.wsBuf.length = 0;
@@ -655,6 +871,7 @@ function getFilteredEvents(watcher, { kind = 'all', sinceTs = 0, filter = '', st
     ok: true,
     targetId: watcher.targetId,
     inflight,
+    totalNetwork,
     console: consoleEvents,
     network: networkEvents,
     nav: navEvents,
@@ -682,15 +899,19 @@ async function getRequestDetail(watcher, ref, { fetchBody = true, fetchPostData 
     }
   }
   if (!rec) {
-    throw new Error(`Request "${ref}" not found in buffer (${watcher.networkBuf.length} buffered). Run "chrome-cdp -t <tab> events network" to see IDs.`);
+    throw new Error(`Request "${ref}" not found in buffer (${watcher.networkBuf.length} buffered). Run "chrome-cdp-live -t <tab> events network" to see IDs.`);
   }
 
+  const reqSid = rec.sessionId || watcher.sessionId;
   let postData = rec.postData;
   if (fetchPostData && rec.hasPostData && !postData) {
     try {
-      const res = await daemonSend('Network.getRequestPostData', { requestId: rec.id }, watcher.sessionId, 5000);
+      const res = await daemonSend('Network.getRequestPostData', { requestId: rec.id }, reqSid, 5000);
       if (res && typeof res.postData === 'string') {
         postData = res.postData;
+        if (Buffer.byteLength(postData, 'utf8') <= MAX_BODY_CACHE_ENTRY_BYTES) {
+          rec.postData = postData;
+        }
       }
     } catch {}
   }
@@ -698,17 +919,29 @@ async function getRequestDetail(watcher, ref, { fetchBody = true, fetchPostData 
   let body = null;
   let base64Encoded = false;
   let bodyError = null;
+  let bodySource = null;
   if (fetchBody && rec.isRedirectHop) {
     bodyError = 'redirect hop (body belongs to following request)';
   } else if (fetchBody && !rec.error) {
-    try {
-      const res = await daemonSend('Network.getResponseBody', { requestId: rec.id }, watcher.sessionId, 5000);
-      if (res) {
-        body = res.body;
-        base64Encoded = Boolean(res.base64Encoded);
+    const cached = watcher.bodyCache.get(rec.seq);
+    if (cached) {
+      body = cached.body;
+      base64Encoded = Boolean(cached.base64Encoded);
+      bodySource = 'cache';
+    } else {
+      try {
+        const res = await daemonSend('Network.getResponseBody', { requestId: rec.id }, reqSid, 5000);
+        if (res) {
+          body = res.body;
+          base64Encoded = Boolean(res.base64Encoded);
+          bodySource = 'live';
+          if (typeof body === 'string') {
+            cacheResponseBody(watcher, rec, body, base64Encoded);
+          }
+        }
+      } catch (err) {
+        bodyError = err.message || String(err);
       }
-    } catch (err) {
-      bodyError = err.message || String(err);
     }
   }
 
@@ -722,6 +955,9 @@ async function getRequestDetail(watcher, ref, { fetchBody = true, fetchPostData 
       method: rec.method,
       url: rec.url,
       resourceType: rec.resourceType || '',
+      targetType: rec.targetType || 'page',
+      targetUrl: rec.targetUrl || '',
+      initiator: rec.initiator || null,
       redirectedFrom: rec.redirectedFrom || null,
       status: rec.status,
       mime: rec.mime,
@@ -734,6 +970,7 @@ async function getRequestDetail(watcher, ref, { fetchBody = true, fetchPostData 
       blockedCookies: rec.blockedCookies || [],
       body,
       base64Encoded,
+      bodySource,
       bodyError,
     },
   };
@@ -816,7 +1053,10 @@ function ensureConnected(timeoutMs = DEFAULT_CONNECT_TIMEOUT) {
             if (owner) owner.sessions.delete(sid);
             sessionOwners.delete(sid);
             const w = watcherSessions.get(sid);
-            if (w) teardownWatcher(w.targetId, 'detached');
+            if (w) {
+              if (w.sessionId === sid) teardownWatcher(w.targetId, 'detached');
+              else detachChildSession(w, sid);
+            }
           }
           if (data.method === 'Target.targetDestroyed' && data.params && data.params.targetId) {
             snapshotCache.delete(data.params.targetId);
@@ -825,7 +1065,7 @@ function ensureConnected(timeoutMs = DEFAULT_CONNECT_TIMEOUT) {
           if (data.sessionId) {
             const watcher = watcherSessions.get(data.sessionId);
             if (watcher) {
-              handleWatcherEvent(watcher, data.method, data.params || {});
+              handleWatcherEvent(watcher, data.method, data.params || {}, data.sessionId);
             }
             const owner = sessionOwners.get(data.sessionId);
             if (owner) sendLine(owner, data);
@@ -897,7 +1137,7 @@ async function handleControl(client, msg) {
 
       case 'watch': {
         if (!msg.targetId) throw new Error('Missing targetId for watch');
-        const res = await startWatch(msg.targetId, { overlay: Boolean(msg.overlay) });
+        const res = await startWatch(msg.targetId, { overlay: Boolean(msg.overlay), frames: Boolean(msg.frames) });
         reply(res);
         return;
       }
@@ -917,6 +1157,10 @@ async function handleControl(client, msg) {
             targetId: w.targetId,
             startedAt: w.startedAt,
             overlayEnabled: Boolean(w.overlayEnabled),
+            framesEnabled: Boolean(w.framesEnabled),
+            childTargets: w.childSessions.size,
+            cachedBodies: w.bodyCache.size,
+            cachedBodyKB: Math.round(w.bodyCacheBytes / 1024),
             consoleCount: w.consoleBuf.length,
             networkCount: w.networkBuf.length,
             inflightCount: w.inflight.size,
@@ -944,6 +1188,7 @@ async function handleControl(client, msg) {
           resourceTypes: msg.resourceTypes || [],
           full: Boolean(msg.full),
           clear: Boolean(msg.clear),
+          limit: msg.limit ? Number(msg.limit) : 0,
         }));
         return;
       }

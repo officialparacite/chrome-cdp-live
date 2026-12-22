@@ -33,7 +33,7 @@ const VALUE_FLAGS = new Set([
   'format', 'quality', 'duration', 'filter', 'status',
   'domain', 'name', 'value', 'url', 'width', 'height', 'dpr', 'ua',
   'since', 'label', 'color', 'ttl', 'state', 'settle', 'response', 'console', 'type',
-  'goal', 'model', 'ollama', 'threshold', 'top',
+  'goal', 'model', 'ollama', 'threshold', 'top', 'limit',
 ]);
 
 const OPTIONAL_NUM_FLAGS = new Set(['network-idle']);
@@ -132,6 +132,7 @@ function formatEvalValue(value) {
 
 function formatNetworkLine(r) {
   const seq = r.seq !== undefined ? `[#${r.seq}] ` : '';
+  const targetTag = r.targetType && r.targetType !== 'page' ? `[${r.targetType}] ` : '';
   const st = r.error ? `ERR:${r.error}` : (r.status ?? 'PENDING');
   const meta = [r.resourceType, r.mime, r.size ? `${r.size}B` : ''].filter(Boolean).join(', ');
   const reqTags = [];
@@ -145,7 +146,7 @@ function formatNetworkLine(r) {
   if (resTags.length) tagParts.push(`res:${resTags.join(',')}`);
   const tags = tagParts.length ? ` [${tagParts.join(' | ')}]` : '';
   const redir = r.redirectedFrom ? ` (redirected)` : '';
-  return `${seq}[${st}] ${r.method} ${r.url}${meta ? ` (${meta})` : ''}${redir}${tags}`;
+  return `${seq}${targetTag}[${st}] ${r.method} ${r.url}${meta ? ` (${meta})` : ''}${redir}${tags}`;
 }
 
 function formatWsLine(e) {
@@ -177,7 +178,20 @@ function formatRequestDetail(req, maxChars = 0) {
   const st = req.error ? `ERR:${req.error}` : (req.status ?? 'PENDING');
   const meta = [req.resourceType, req.mime, req.size ? `${req.size}B` : ''].filter(Boolean).join(', ');
   const lines = [`[#${req.seq}] ${req.method} ${req.url} -> ${st}${meta ? ` (${meta})` : ''}`];
+  if (req.targetType && req.targetType !== 'page') {
+    lines.push(`Target: ${req.targetType}${req.targetUrl ? ` ${req.targetUrl}` : ''}`);
+  }
   if (req.redirectedFrom) lines.push(`Redirected from: ${req.redirectedFrom}`);
+  if (req.initiator) {
+    const init = req.initiator;
+    const loc = init.url ? ` ${init.url}${init.line !== undefined ? `:${init.line + 1}${init.col !== undefined ? `:${init.col + 1}` : ''}` : ''}` : '';
+    lines.push('\n--- Initiator ---');
+    lines.push(`  ${init.type || 'other'}${loc}`);
+    for (const f of (init.stack || []).slice(0, 5)) {
+      const fLoc = f.url ? `${f.url}${f.line !== undefined ? `:${f.line + 1}${f.col !== undefined ? `:${f.col + 1}` : ''}` : ''}` : '(inline)';
+      lines.push(`  ${f.fn || '(anonymous)'} @ ${fLoc}`);
+    }
+  }
   lines.push('\n--- Request Headers ---');
   lines.push(formatHeadersBlock(req.requestHeaders));
   if (req.postData !== null && req.postData !== undefined && req.postData !== '') {
@@ -190,7 +204,8 @@ function formatRequestDetail(req, maxChars = 0) {
     lines.push('\n--- Blocked Cookies ---');
     lines.push(JSON.stringify(req.blockedCookies, null, 2));
   }
-  lines.push('\n--- Response Body ---');
+  const bodyLabel = req.bodySource === 'cache' ? '\n--- Response Body (cached) ---' : '\n--- Response Body ---';
+  lines.push(bodyLabel);
   if (req.body !== null && req.body !== undefined) {
     if (req.base64Encoded) {
       lines.push(`[base64, ${req.body.length} chars]`);
@@ -1142,9 +1157,9 @@ function requireDaemon(client, feature) {
   }
 }
 
-async function ensureWatched(client, targetId, { overlay = false } = {}) {
+async function ensureWatched(client, targetId, { overlay = false, frames = false } = {}) {
   requireDaemon(client, 'watch');
-  const res = await client.control({ __daemon: 'watch', targetId, overlay });
+  const res = await client.control({ __daemon: 'watch', targetId, overlay, frames });
   if (!res.ok) throw new Error(res.error || 'Failed to watch tab');
   return res;
 }
@@ -1270,13 +1285,13 @@ Global flags:
   -h, --help           Show this help
 
 Realtime commands (daemon):
-  watch [--overlay]                  Start live raw HTTP/WS/console/nav watcher (overlay opt-in)
+  watch [--overlay] [--frames]       Start live raw HTTP/WS/console/nav watcher (overlay & frames/workers opt-in)
   unwatch                            Stop watching tab
   watchers                           List active watched tabs and buffer counts
-  events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <p>] [--type <csv>] [--full] [--clear]
-                                     Instant raw read of buffered events (0ms wait; nothing hidden by default)
+  events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <p>] [--type <csv>] [--limit <n>] [--full] [--clear]
+                                     Instant raw read of buffered events (0ms wait; 1000-req buffer, nothing hidden by default)
   req <seq|requestId> [--no-body] [--curl] [--max <n>] [--json]
-                                     Full raw request/response (incl. Cookie, Set-Cookie, postData, body)
+                                     Full raw request/response (incl. Cookie, Set-Cookie, initiator, postData, cached body)
   tail [console|network|nav|ws|all] [--duration <ms>] [--filter <s>]
                                      Stream live browser events as they happen
   overlay status "<text>" [--state idle|watching|acting|paused]
@@ -1364,10 +1379,17 @@ async function runCommand(ctx, cmd, args, flags) {
     case 'watch': {
       const target = await resolveTab(client, flags.tab);
       ctx.currentTargetId = target.targetId;
-      const res = await ensureWatched(client, target.targetId, { overlay: Boolean(flags.overlay) });
+      const res = await ensureWatched(client, target.targetId, {
+        overlay: Boolean(flags.overlay),
+        frames: Boolean(flags.frames),
+      });
       if (flags.json) return { output: res };
+      const modes = [];
+      if (res.overlayEnabled) modes.push('overlay on');
+      if (res.framesEnabled) modes.push('frames/workers on');
+      const modeStr = modes.length ? ` (${modes.join(', ')})` : '';
       return {
-        text: `Watching ${target.targetId.slice(0, 8)} | ${target.title || target.url}${res.overlayEnabled ? ' (overlay on)' : ''}${res.alreadyWatching ? ' [already active]' : ''}`,
+        text: `Watching ${target.targetId.slice(0, 8)} | ${target.title || target.url}${modeStr}${res.alreadyWatching ? ' [already active]' : ''}`,
       };
     }
 
@@ -1389,7 +1411,9 @@ async function runCommand(ctx, cmd, args, flags) {
       const lines = res.watchers.map((w) => {
         const pre = w.preempted ? ` PAUSED(${w.preempted.reason})` : '';
         const ov = w.overlayEnabled ? ' overlay' : '';
-        return `${w.targetId.slice(0, 8)} | console=${w.consoleCount} net=${w.networkCount} inflight=${w.inflightCount} ws=${w.wsCount || 0} nav=${w.navCount} subs=${w.subscribers}${ov}${pre}`;
+        const fr = w.framesEnabled ? ` frames(${w.childTargets || 0})` : '';
+        const ca = w.cachedBodies > 0 ? ` cached=${w.cachedBodies}(${w.cachedBodyKB || 0}KB)` : '';
+        return `${w.targetId.slice(0, 8)} | console=${w.consoleCount} net=${w.networkCount} inflight=${w.inflightCount} ws=${w.wsCount || 0} nav=${w.navCount} subs=${w.subscribers}${ov}${fr}${ca}${pre}`;
       });
       return { text: lines.join('\n') };
     }
@@ -1398,10 +1422,11 @@ async function runCommand(ctx, cmd, args, flags) {
       requireDaemon(client, 'events');
       const kind = (args[0] || 'all').toLowerCase();
       if (!['all', 'console', 'network', 'nav', 'ws'].includes(kind)) {
-        throw new Error('Usage: chrome-cdp-live events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--type <csv>] [--full] [--clear]');
+        throw new Error('Usage: chrome-cdp-live events [console|network|nav|ws|all] [--since <ms>] [--filter <s>] [--status <prefix>] [--type <csv>] [--limit <n>] [--full] [--clear]');
       }
       const target = await resolveTab(client, flags.tab);
       const resourceTypes = flags.type ? String(flags.type).split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const limit = flags.limit ? Number(flags.limit) : 0;
       const res = await client.control({
         __daemon: 'events',
         targetId: target.targetId,
@@ -1412,6 +1437,7 @@ async function runCommand(ctx, cmd, args, flags) {
         resourceTypes,
         full: Boolean(flags.full),
         clear: Boolean(flags.clear),
+        limit,
       });
       if (!res.ok) throw new Error(res.error || 'Failed to read events');
       if (flags.json) return { output: res };
@@ -1427,6 +1453,9 @@ async function runCommand(ctx, cmd, args, flags) {
       for (const n of res.nav || []) lines.push(formatNavLine(n));
       for (const w of res.ws || []) lines.push(formatWsLine(w));
       if (!lines.length) return { text: `(no buffered ${kind} events; inflight=${res.inflight})` };
+      if (limit > 0 && res.totalNetwork > (res.network || []).length) {
+        lines.push(`... (showing last ${res.network.length} of ${res.totalNetwork} buffered network requests; omit --limit for all)`);
+      }
       return { text: lines.join(flags.full ? '\n\n' : '\n') };
     }
 

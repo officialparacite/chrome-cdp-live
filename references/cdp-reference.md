@@ -17,29 +17,33 @@ diffs, opt-in overlays, preemption, batching, and raw CDP commands.
 
 Chrome strips `Cookie` and `Set-Cookie` from standard `requestWillBeSent` /
 `responseReceived` events. `chrome-cdp-live-daemon.mjs` automatically merges
-`Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo`
-and preserves redirect hops with their own `[#seq]` IDs—nothing is hidden or
-redacted.
+`Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo`,
+stores the last **1,000 requests**, captures JS `initiator` call stacks,
+eagerly caches `XHR`/`Fetch`/`Document`/`EventSource`/`Other` response bodies
+and omitted `postData` (bounded LRU: `1 MB`/body, `25 MB`/tab) so bodies survive
+redirects/navigation, and preserves redirect hops with their own `[#seq]`
+IDs—nothing is hidden or redacted.
 
 ```bash
-# 1. Start watching (or just run snapshot / --diff to auto-watch)
+# 1. Start watching (add --frames to also attach cross-origin iframes & Web/Service Workers)
 chrome-cdp-live -t 0 watch
+chrome-cdp-live -t 0 watch --frames
 
-# 2. Interact with the site (click, type, nav), then list ALL buffered requests
+# 2. Interact with the site (click, type, nav), then list ALL buffered requests (up to 1000)
 chrome-cdp-live -t 0 events network
 
 # Narrow ONLY when you want to
-chrome-cdp-live -t 0 events network --type fetch,xhr
+chrome-cdp-live -t 0 events network --type fetch,xhr --limit 50
 chrome-cdp-live -t 0 events network --filter /api/ --status 4
 
-# 3. Inspect 100% raw request/response (Cookie, HttpOnly Set-Cookie, postData, body)
+# 3. Inspect 100% raw request/response (Cookie, Set-Cookie, initiator stack, postData, cached body)
 chrome-cdp-live -t 0 req 14
 chrome-cdp-live -t 0 req 14 --json
 
 # 4. Export as a reproducible curl command (preserves Cookie, Auth, headers, body)
 chrome-cdp-live -t 0 req 14 --curl
 
-# 5. Dump raw headers inline for every matching request
+# 5. Dump raw headers + initiator inline for every matching request
 chrome-cdp-live -t 0 events network --filter /api/ --full
 
 # 6. Inspect raw WebSocket frames (sent / received)
