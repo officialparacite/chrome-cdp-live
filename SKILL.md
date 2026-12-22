@@ -37,10 +37,13 @@ RAM at **0 token cost**, and caches the last snapshot for minimal DOM diffs.
 * Chrome must have remote debugging enabled at `chrome://inspect/#remote-debugging`
   (or via `--remote-debugging-port`). `chrome-cdp-live` reads
   `~/.config/google-chrome/DevToolsActivePort` dynamically; do not hardcode port `9222`.
-* **Sandbox note:** In sandboxed terminals, `127.0.0.1`,
-  `~/.local/state/chrome-cdp-live/daemon.sock`, and
-  `~/.config/google-chrome/DevToolsActivePort` may be blocked. Run `chrome-cdp-live`
-  commands with `BypassSandbox: true`.
+* **Sandbox note:** Run `chrome-cdp-live` **sandboxed by default**
+  (`BypassSandbox: false`). Because the daemon listens on the local Unix socket
+  `~/.local/state/chrome-cdp-live/daemon.sock` (not TCP), it runs directly
+  inside the sandbox with no approval prompts (~40 ms per call). Only fall back
+  to `BypassSandbox: true` if the socket is actually blocked (for example,
+  working from a workspace outside `~`, using `CHROME_CDP_DIRECT=1`, or running
+  `systemctl --user`).
 * Before the first connection after Chrome starts, tell the user in one line:
   "Your browser may ask you to allow the connection. Click Allow."
 
@@ -116,8 +119,10 @@ Working etiquette:
    `key`, `select`, or `nav` to get only `+ / ~ / -` changed elements and new
    errors in one call (auto falls back to full snapshot on URL change or `>50%`
    DOM churn).
-5. **Batch multi-step flows:** Use `chrome-cdp-live batch` to chain steps (halts
-   automatically if the user clicks `Stop` or double-taps `Esc`).
+5. **Batch multi-step flows into 1–2 turns:** Use `chrome-cdp-live batch` (halts
+   automatically if the user clicks `Stop` or double-taps `Esc`) or chain
+   `open`/`nav` + `wait` + `eval`/`snapshot` in a single shell command instead
+   of issuing one browser command per LLM turn.
 6. **Local System-One decision model (optional, 0 cloud tokens):** When Ollama
    is running (`tev1:0.8b` default, 100% GPU), use `decide --goal "..." [--act]`,
    `triage-net --goal "..."` (ranks raw buffered requests without hiding any),
